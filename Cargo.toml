@@ -24,7 +24,6 @@ members = [
     "wasm",
     "wasm/core",
     "math",
-    "crypto/flint",
     "crypto/hashes",
     "crypto/muhash",
     "crypto/addresses",
@@ -109,7 +108,6 @@ kaspa-consensusmanager = { version = "2.1.0", path = "components/consensusmanage
 kaspa-core = { version = "2.1.0", path = "core" }
 kaspa-daemon = { version = "2.1.0", path = "daemon" }
 kaspa-database = { version = "2.1.0", path = "database" }
-kaspa-flint-sys = { version = "2.1.0", path = "crypto/flint" }
 kaspa-grpc-client = { version = "2.1.0", path = "rpc/grpc/client" }
 kaspa-grpc-core = { version = "2.1.0", path = "rpc/grpc/core" }
 kaspa-grpc-server = { version = "2.1.0", path = "rpc/grpc/server" }
@@ -169,7 +167,6 @@ async-stream = "0.3.5"
 async-trait = "0.1.92"
 base64 = "0.22.1"
 bincode = { version = "1.3.3", default-features = false }
-bindgen = "0.72.1"
 bitflags = "2.9.4"
 blake2 = { version = "0.10.6", default-features = false }
 blake2b_simd = { version = "1.0.2", default-features = false }
@@ -325,8 +322,8 @@ risc0-zkp = "=3.0.6"
 risc0-groth16 = "=3.0.6"
 risc0-zkvm = { version = "=3.1.0", default-features = false }
 risc0-zkvm-platform = "=2.2.3"
-flint3-sys = { version = "=3.6.3", features = ["gmp-mpfr-sys"] }
-gmp-mpfr-sys = "1.7.1"
+ruint = { version = "1.20.0", default-features = false, features = ["alloc"] }
+
 # workflow dependencies that are not a part of core libraries
 
 # workflow-perf-monitor = { path = "../../../workflow-perf-monitor-rs" }

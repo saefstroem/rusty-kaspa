@@ -1,12 +1,9 @@
-//! BigUint supplies the base arithmetic on targets without FLINT. Native
-//! tests also use it as a reference for the FLINT coefficient operations.
+//! Test the coefficient arithmetic against direct BigUint calculations.
 
 use super::Base;
 use num_bigint::BigUint;
 
 impl Base for BigUint {
-    type Element = BigUint;
-
     fn decode(&self, bytes: &[u8]) -> Option<BigUint> {
         let x = BigUint::from_bytes_le(bytes);
         (&x < self).then_some(x)

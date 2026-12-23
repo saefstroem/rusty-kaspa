@@ -482,7 +482,28 @@ impl Parts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Split,
+    Sequential,
+}
+
+enum Verifier {
+    Split(Parts),
+    Sequential(Built),
+}
+
 pub fn build(pf: &Proof, debug: bool) -> Parts {
+    let Verifier::Split(parts) = build_verifier(pf, debug, Layout::Split) else { unreachable!() };
+    parts
+}
+
+fn build_sequential(pf: &Proof) -> Built {
+    let Verifier::Sequential(script) = build_verifier(pf, false, Layout::Sequential) else { unreachable!() };
+    script
+}
+
+fn build_verifier(pf: &Proof, debug: bool, script_layout: Layout) -> Verifier {
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -742,34 +763,31 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             a = qmul(a, a);
         }
     }
+    // The sequential script reads the same context from the end of its shared payload.
+    let ctx_start = if script_layout == Layout::Sequential { pl.b.len() } else { 0 };
     let mut ctx = root_bytes.clone();
     ctx.extend_from_slice(&pl.b[trace_root..trace_root + 96]);
     ctx.extend_from_slice(&pl.b[fri_roots[0]..fri_roots[0] + 32 * n_layers]);
-    let c_last = ctx.len();
+    let c_last = ctx_start + ctx.len();
     ctx.extend(words(last_layer));
-    let c_oqc = ctx.len();
+    let c_oqc = ctx_start + ctx.len();
     ctx.extend(words(oqc));
-    let c_alpha = ctx.len();
+    let c_alpha = ctx_start + ctx.len();
     for (_, a) in &alphas {
         ctx.extend(words(*a));
     }
-    let c_groups = ctx.len();
+    let c_groups = ctx_start + ctx.len();
     for grp in &groups {
         for v in [grp.d, grp.e, grp.f, grp.a, grp.b] {
             ctx.extend(words(v));
         }
     }
-    let c_pos = ctx.len();
+    let c_pos = ctx_start + ctx.len();
     for &q in &queries {
         ctx.extend((q as u32).to_le_bytes());
     }
-    let (c_trace, c_fri) = (32, 128);
+    let (c_trace, c_fri) = (ctx_start + 32, ctx_start + 128);
     let digest = Blake2s256::digest(&ctx).to_vec();
-
-    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
-    let accepted = accepted_redeem(&root_bytes, &output);
-    let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
-    let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
 
     let mut g = G::new(debug, &[]);
     define_m31_tower(&mut g);
@@ -1130,10 +1148,6 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.take("T");
     g.check("context digest");
     drop_all(&mut g);
-    successor(&mut g, &successor_spk);
-    g.section("context digest and successor");
-    let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
-    let sections = g.sections;
 
     let n_groups = groups.len();
     let leaf_pos: Vec<Vec<usize>> = (0..4)
@@ -1369,62 +1383,81 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.drop_slot("q");
     };
 
-    let query_parts: Vec<Built> = batches
+    let emit_queries = |g: &mut G, batch: Range<usize>, query_start: usize| {
+        g.data(&digest);
+        g.name("T");
+        g.read(ctx_start, ctx.len());
+        g.blake();
+        g.take("T");
+        g.check("context digest");
+        g.read(ctx_start, 32);
+        g.name("root");
+        g.read(c_oqc, 16);
+        g.name(&pw(1));
+        let top_bit = exps.last().unwrap().ilog2();
+        for b in 1..=top_bit {
+            g.pick(&pw(1 << (b - 1)));
+            g.op(OpDup, 0, Some(16));
+            g.f(OpFieldMul);
+            g.name(&pw(1 << b));
+        }
+        for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
+            let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
+            g.pick(&pw(bits.next().unwrap()));
+            for b in bits {
+                g.pick(&pw(b));
+                g.f(OpFieldMul);
+            }
+            g.name(&pw(e));
+        }
+        for b in 0..=top_bit {
+            if !exps.contains(&(1 << b)) {
+                g.drop_slot(&pw(1 << b));
+            }
+        }
+        g.data(&words([0, 0, P - 2, 0]));
+        g.name("p0");
+        for (i, (n, _)) in alphas.iter().enumerate() {
+            g.read(c_alpha + 16 * i, 16);
+            g.name(n);
+        }
+        for gi in 0..n_groups {
+            for (j, v) in GROUP_FIELDS.iter().enumerate() {
+                g.read(c_groups + 80 * gi + 16 * j, 16);
+                g.name(&format!("{v}{gi}"));
+            }
+        }
+        for (i, k) in batch.enumerate() {
+            emit_query(g, k, query_start + i * stride);
+        }
+        drop_all(g);
+    };
+
+    if script_layout == Layout::Sequential {
+        emit_queries(&mut g, 0..n_queries, q_base);
+        g.num(1);
+        pl.put(&ctx);
+        return Verifier::Sequential(Built { redeem: g.s, payload: pl.b, checks: g.checks });
+    }
+
+    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
+    let accepted = accepted_redeem(&root_bytes, &output);
+    let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
+    let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
+    successor(&mut g, &successor_spk);
+    g.section("context digest and successor");
+    let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
+    let sections = g.sections;
+
+    let query_parts = batches
         .iter()
         .map(|batch| {
             let mut g = G::new(debug, &[]);
             define_m31_tower(&mut g);
-            g.data(&digest);
-            g.name("T");
-            g.read(0, ctx.len());
-            g.blake();
-            g.take("T");
-            g.check("context digest");
-            g.read(0, 32);
-            g.name("root");
-            g.read(c_oqc, 16);
-            g.name(&pw(1));
-            let top_bit = exps.last().unwrap().ilog2();
-            for b in 1..=top_bit {
-                g.pick(&pw(1 << (b - 1)));
-                g.op(OpDup, 0, Some(16));
-                g.f(OpFieldMul);
-                g.name(&pw(1 << b));
-            }
-            for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
-                let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
-                g.pick(&pw(bits.next().unwrap()));
-                for b in bits {
-                    g.pick(&pw(b));
-                    g.f(OpFieldMul);
-                }
-                g.name(&pw(e));
-            }
-            for b in 0..=top_bit {
-                if !exps.contains(&(1 << b)) {
-                    g.drop_slot(&pw(1 << b));
-                }
-            }
-            g.data(&words([0, 0, P - 2, 0]));
-            g.name("p0");
-            for (i, (n, _)) in alphas.iter().enumerate() {
-                g.read(c_alpha + 16 * i, 16);
-                g.name(n);
-            }
-            for gi in 0..n_groups {
-                for (j, v) in GROUP_FIELDS.iter().enumerate() {
-                    g.read(c_groups + 80 * gi + 16 * j, 16);
-                    g.name(&format!("{v}{gi}"));
-                }
-            }
-            let mut payload = ctx.clone();
-            for k in batch.clone() {
-                let qb = payload.len();
-                payload.extend_from_slice(&pl.b[q_base + k * stride..q_base + (k + 1) * stride]);
-                emit_query(&mut g, k, qb);
-            }
-            drop_all(&mut g);
+            emit_queries(&mut g, batch.clone(), ctx.len());
             successor(&mut g, &successor_spk);
+            let mut payload = ctx.clone();
+            payload.extend_from_slice(&pl.b[q_base + batch.start * stride..q_base + batch.end * stride]);
             Built { redeem: g.s, payload, checks: g.checks }
         })
         .collect();
@@ -1445,7 +1478,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         ("composition leaf", (1, qb0 + ql.leaf[3])),
         ("DEEP inverse", (1, qb0 + ql.deep)),
     ]);
-    Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
+    Verifier::Split(Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at })
 }
 
 fn conj_top(g: &mut G, n: &str) {

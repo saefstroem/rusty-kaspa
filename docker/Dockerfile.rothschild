@@ -1,11 +1,6 @@
 # ---------------------------------------- Chef image -------------------------------------------
 FROM rust:1.91-alpine3.23 AS chef
 RUN apk --no-cache add \
-  autoconf \
-  automake \
-  libtool \
-  m4 \
-  make \
   musl-dev \
   protobuf-dev \
   g++ \

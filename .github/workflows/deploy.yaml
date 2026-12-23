@@ -80,13 +80,6 @@ jobs:
           cp target/release/kaspa-wallet.exe bin/
           cp target/release/stratum-bridge.exe bin/
           ./bin/kaspad.exe --version
-
-          # FLINT and its dependencies are statically linked into the executables.
-          mkdir -p bin/licenses
-          cp crypto/flint/NOTICE.md bin/licenses/
-          for port in flint gmp mpfr pthreads gettimeofday; do
-            cp target/release/build/kaspa-flint-sys-*/out/vcpkg_installed/x64-windows-kaspa/share/"$port"/copyright "bin/licenses/$port.txt"
-          done
           archive="bin/rusty-kaspa-${{ github.event.release.tag_name }}-win64.zip"
           powershell "Compress-Archive bin/* \"${archive}\""
           echo "archive=${archive}" >> $GITHUB_ENV

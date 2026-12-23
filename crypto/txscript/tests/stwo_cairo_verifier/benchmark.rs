@@ -1,7 +1,7 @@
 //! Run with `cargo test --release --locked -p kaspa-txscript --test stwo_cairo_verifier full_proof_verification -- --ignored --nocapture`.
 
 use super::*;
-use kaspa_consensus_core::tx::PopulatedTransaction;
+use kaspa_consensus_core::tx::{PopulatedTransaction, VerifiableTransaction};
 use kaspa_txscript::parse_script;
 use std::time::Instant;
 
@@ -81,6 +81,58 @@ fn full_proof_verification() {
         "{} queries, {} transactions, {definitions} field definitions, {bytes} bytes, compute mass {compute}, median {:.3} ms over {} runs",
         proof.c("n_queries"),
         transactions.len(),
+        median.as_secs_f64() * 1_000.0,
+        times.len()
+    );
+}
+
+#[test]
+#[ignore = "single-script STWO verification benchmark"]
+fn sequential_script_verification() {
+    let proof = load_proof();
+    let Built { redeem: script, payload, .. } = build_sequential(&proof);
+    let definitions = field_definitions(&script);
+    assert_eq!(definitions, 1);
+    let script_size = script.len();
+    let payload_size = payload.len();
+
+    // Supply the proof payload to OpTxPayloadSubstr and execute the verifier
+    // directly as the spent output's script.
+    let input = TransactionInput::new(TransactionOutpoint::new(Hash::default(), 0), vec![], 0, 0);
+    let entry = UtxoEntry::new(VALUE, ScriptPublicKey::from_vec(0, script), 0, false, None);
+    let tx = new_tx(vec![input], vec![], payload);
+    let tx = PopulatedTransaction::new(&tx, vec![entry]);
+    let (input, entry) = tx.populated_input(0);
+    let cache = Cache::new(1);
+    let reused = SigHashReusedValuesUnsync::new();
+    let replay = || {
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &tx,
+            input,
+            0,
+            entry,
+            EngineCtx::new(&cache).with_reused(&reused),
+            Default::default(),
+            ScriptUnits(u64::MAX),
+        );
+        let start = Instant::now();
+        let result = vm.execute();
+        let elapsed = start.elapsed();
+        result.unwrap();
+        (elapsed, vm.used_script_units())
+    };
+    for _ in 0..3 {
+        replay();
+    }
+    let mut times: [_; 54] = std::array::from_fn(|_| replay().0);
+    times.sort_unstable();
+    let mid = times.len() / 2;
+    let median = (times[mid - 1] + times[mid]) / 2;
+    let (_, units) = replay();
+    println!(
+        "{} queries, {script_size} script bytes, {payload_size} payload bytes, {definitions} field definition, {} script units, median {:.3} ms over {} runs",
+        proof.c("n_queries"),
+        units.0,
         median.as_secs_f64() * 1_000.0,
         times.len()
     );

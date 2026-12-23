@@ -23,7 +23,7 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
   1. Install general prerequisites
 
       ```bash
-      sudo apt install curl git build-essential libssl-dev pkg-config autoconf automake libtool m4
+      sudo apt install curl git build-essential libssl-dev pkg-config
       ```
 
   2. Install Protobuf (required for gRPC)
@@ -90,17 +90,7 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
       ```bash
       rustup target add wasm32-unknown-unknown
       ```
-  7. For native x64 builds, install Visual Studio 2022 Build Tools with **Desktop development with C++** and bootstrap [vcpkg](https://github.com/microsoft/vcpkg) once in PowerShell.
-
-      ```powershell
-      git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-      C:\vcpkg\bootstrap-vcpkg.bat
-      $env:VCPKG_ROOT = 'C:\vcpkg'
-      ```
-
-      Set `VCPKG_ROOT` in your user environment to keep it across sessions, or put `vcpkg.exe` on your PATH.
-      The first `cargo build --release` downloads and builds FLINT and its dependencies through vcpkg.
-      The Windows release links them statically and runs without separate FLINT DLLs.
+  7. For native x64 builds, install Visual Studio 2022 Build Tools with **Desktop development with C++**.
 
   8. Clone the repo
       ```bash
@@ -114,9 +104,9 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
   <summary>Building on Mac OS</summary>
 
 
-  1. Install Protobuf for gRPC and GNU Autotools for FLINT
+  1. Install Protobuf (required for gRPC)
       ```bash
-      brew install protobuf autoconf automake libtool m4
+      brew install protobuf
       ```
   2. Install llvm.
 

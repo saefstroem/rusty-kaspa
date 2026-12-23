@@ -12,25 +12,12 @@
 //! the opcodes require division, primality or irreducibility.
 
 use crate::TxScriptError;
+use ruint::aliases::{U128, U256, U512, U1024, U2048, U4096};
 use smallvec::SmallVec;
 
-cfg_if::cfg_if! {
-    if #[cfg(any(
-        all(unix, target_pointer_width = "64"),
-        all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")
-    ))] {
-        mod flint;
-        use flint::arithmetic;
-
-        #[cfg(test)]
-        mod portable;
-    } else {
-        mod portable;
-        fn arithmetic(p: &[u8], levels: &[u8]) -> Result<Box<dyn Arithmetic>, TxScriptError> {
-            Ok(Box::new(Tower::new(p.len(), num_bigint::BigUint::from_bytes_le(p), levels)?))
-        }
-    }
-}
+mod coefficients;
+#[cfg(test)]
+mod reference;
 
 const MAX_MODULUS_BYTES: usize = 512;
 const MAX_DEGREE: usize = 255;
@@ -53,7 +40,18 @@ impl Field {
         if p.is_empty() || p.len() > MAX_MODULUS_BYTES || p.last() == Some(&0) || p == [1] {
             return Err(invalid("expected a minimally encoded modulus between 2 and 2^4096 - 1"));
         }
-        Ok(Self(arithmetic(p, levels)?))
+        // Each tower uses the smallest supported integer that holds its modulus.
+        let width = p.len();
+        let tower: Box<dyn Arithmetic> = match width {
+            1..=8 => Box::new(Tower::new(width, coefficients::word(p), levels)?),
+            9..=16 => Box::new(Tower::new(width, U128::from_le_slice(p), levels)?),
+            17..=32 => Box::new(Tower::new(width, U256::from_le_slice(p), levels)?),
+            33..=64 => Box::new(Tower::new(width, U512::from_le_slice(p), levels)?),
+            65..=128 => Box::new(Tower::new(width, U1024::from_le_slice(p), levels)?),
+            129..=256 => Box::new(Tower::new(width, U2048::from_le_slice(p), levels)?),
+            _ => Box::new(Tower::new(width, U4096::from_le_slice(p), levels)?),
+        };
+        Ok(Self(tower))
     }
 
     pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
@@ -78,15 +76,14 @@ trait Arithmetic: Send + Sync {
     fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError>;
 }
 
-trait Base: Send + Sync {
-    type Element: Default + Send + Sync;
-
-    fn decode(&self, bytes: &[u8]) -> Option<Self::Element>;
-    fn encode(value: &Self::Element, bytes: &mut [u8]);
-    fn add(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
-    fn sub(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
-    fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
-    fn add_mul(&self, sum: &Self::Element, a: &Self::Element, b: &Self::Element) -> Self::Element;
+// The modulus and its canonical residues use the same unsigned integer type.
+trait Base: Default + Send + Sync {
+    fn decode(&self, bytes: &[u8]) -> Option<Self>;
+    fn encode(value: &Self, bytes: &mut [u8]);
+    fn add(&self, a: &Self, b: &Self) -> Self;
+    fn sub(&self, a: &Self, b: &Self) -> Self;
+    fn mul(&self, a: &Self, b: &Self) -> Self;
+    fn add_mul(&self, sum: &Self, a: &Self, b: &Self) -> Self;
 }
 
 // Keep the coefficients of small extensions inline, including all of Stwo's fields.
@@ -95,10 +92,10 @@ type Coefficients<E> = SmallVec<[E; 4]>;
 struct Tower<B: Base> {
     base: B,
     width: usize,
-    levels: Vec<Level<B::Element>>,
-    lhs: Coefficients<B::Element>,
-    rhs: Coefficients<B::Element>,
-    result: Coefficients<B::Element>,
+    levels: Vec<Level<B>>,
+    lhs: Coefficients<B>,
+    rhs: Coefficients<B>,
+    result: Coefficients<B>,
 }
 
 struct Level<E> {
@@ -113,7 +110,7 @@ fn zeros<E: Default>(len: usize) -> Coefficients<E> {
     std::iter::repeat_with(E::default).take(len).collect()
 }
 
-fn decode<B: Base>(base: &B, width: usize, bytes: &[u8], out: &mut [B::Element]) -> Result<(), TxScriptError> {
+fn decode<B: Base>(base: &B, width: usize, bytes: &[u8], out: &mut [B]) -> Result<(), TxScriptError> {
     for (chunk, slot) in bytes.chunks_exact(width).zip(out) {
         *slot = base.decode(chunk).ok_or_else(|| invalid("field element is not canonical"))?;
     }
@@ -220,10 +217,9 @@ impl<B: Base> Arithmetic for Tower<B> {
     }
 }
 
-// Accumulate a product of two elements from the same level. At the bottom
-// of the tower, FLINT can multiply and accumulate in a single call.
+// Accumulate a product of two elements from the same level directly into out.
 #[inline]
-fn add_product<B: Base>(base: &B, levels: &mut [Level<B::Element>], out: &mut [B::Element], x: &[B::Element], y: &[B::Element]) {
+fn add_product<B: Base>(base: &B, levels: &mut [Level<B>], out: &mut [B], x: &[B], y: &[B]) {
     match (x, y) {
         ([a], [b]) => out[0] = base.add_mul(&out[0], a, b),
         ([a, b], [c, d]) => {
@@ -239,13 +235,7 @@ fn add_product<B: Base>(base: &B, levels: &mut [Level<B::Element>], out: &mut [B
     }
 }
 
-fn add_polynomial_product<B: Base>(
-    base: &B,
-    levels: &mut [Level<B::Element>],
-    out: &mut [B::Element],
-    x: &[B::Element],
-    y: &[B::Element],
-) {
+fn add_polynomial_product<B: Base>(base: &B, levels: &mut [Level<B>], out: &mut [B], x: &[B], y: &[B]) {
     let (level, lower) = levels.split_last_mut().unwrap();
     let stride = level.stride;
     let high = &mut level.high;
@@ -526,7 +516,6 @@ mod tests {
     // The modulus of the base field of BLS12-381 in hexadecimal. See RFC 9380, section 8.8.1.
     const BLS12_381_P: &[u8] = b"1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
 
-    #[cfg(any(all(unix, target_pointer_width = "64"), all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")))]
     #[test]
     fn every_size_agrees_with_the_biguint_reference() {
         let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
@@ -534,7 +523,10 @@ mod tests {
         let mut moduli: Vec<_> =
             [2u64, 3, 6, 15, P as u64, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
         moduli.extend([two.pow(255) - 19u8, BigUint::parse_bytes(BLS12_381_P, 16).unwrap()]);
-        for bits in [8, 64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 3072, 3584] {
+        for bits in [
+            8, 16, 24, 31, 32, 33, 40, 48, 56, 63, 64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024, 1280, 1536, 1792,
+            2048, 3072, 3584,
+        ] {
             moduli.extend([two.pow(bits) - 1u8, two.pow(bits), two.pow(bits) + 1u8]);
         }
         moduli.push(two.pow(4096) - 1u8);
@@ -697,9 +689,9 @@ mod tests {
         assert!(Field::define(&[2], &too_large).is_err());
     }
 
-    #[cfg(any(all(unix, target_pointer_width = "64"), all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")))]
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn flint_field_survives_creator_thread_exit() {
+    fn field_survives_creator_thread_exit() {
         let mut field = std::thread::spawn(|| {
             let p = [0xff; 17];
             let mut polynomial = [0; 34];
@@ -710,7 +702,7 @@ mod tests {
         .join()
         .unwrap();
 
-        // x² = -1 uses a heap-backed constant coefficient.
+        // The tower owns its coefficients after the original thread exits.
         let mut x = [0; 34];
         x[17] = 1;
         let mut minus_one = [0; 34];
