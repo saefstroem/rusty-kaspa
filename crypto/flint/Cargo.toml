@@ -1,0 +1,23 @@
+[package]
+name = "kaspa-flint-sys"
+description = "Native FLINT bindings for Kaspa field arithmetic"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include = ["src/**", "build.rs", "vcpkg.json", "triplets/**", "NOTICE.md"]
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(all(unix, target_pointer_width = "64"))'.dependencies]
+flint3-sys.workspace = true
+
+# The Linux release uses the musl cross-compiler from musl-toolchain/build.sh.
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+gmp-mpfr-sys = { workspace = true, features = ["force-cross"] }
+
+[target.'cfg(windows)'.build-dependencies]
+bindgen.workspace = true
+
+[lints]
+workspace = true

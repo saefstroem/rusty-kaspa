@@ -12,15 +12,18 @@
 
 use crate::TxScriptError;
 
-#[cfg(all(unix, target_pointer_width = "64"))]
-mod flint;
-#[cfg(any(test, not(all(unix, target_pointer_width = "64"))))]
-mod portable;
+cfg_if::cfg_if! {
+    if #[cfg(any(all(unix, target_pointer_width = "64"), all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")))] {
+        mod flint;
+        use flint::Arithmetic;
 
-#[cfg(all(unix, target_pointer_width = "64"))]
-use flint::Arithmetic;
-#[cfg(not(all(unix, target_pointer_width = "64")))]
-use portable::Arithmetic;
+        #[cfg(test)]
+        mod portable;
+    } else {
+        mod portable;
+        use portable::Arithmetic;
+    }
+}
 
 const MAX_MODULUS_BYTES: usize = 512;
 const MAX_DEGREE: usize = 255;
@@ -288,7 +291,7 @@ mod tests {
     // The modulus of the base field of BLS12-381 in hexadecimal. See RFC 9380, section 8.8.1.
     const BLS12_381_P: &[u8] = b"1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
 
-    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[cfg(any(all(unix, target_pointer_width = "64"), all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")))]
     #[test]
     fn every_size_agrees_with_the_biguint_reference() {
         let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
@@ -426,7 +429,7 @@ mod tests {
         assert_eq!(field.apply(FieldOp::Mul, &highest, &x).unwrap(), polynomial);
     }
 
-    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[cfg(any(all(unix, target_pointer_width = "64"), all(target_arch = "x86_64", target_env = "msvc", target_vendor = "pc")))]
     #[test]
     fn flint_field_survives_creator_thread_exit() {
         let mut field = std::thread::spawn(|| {

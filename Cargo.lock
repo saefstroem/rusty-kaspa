@@ -3494,6 +3494,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaspa-flint-sys"
+version = "2.1.0"
+dependencies = [
+ "bindgen",
+ "flint3-sys",
+ "gmp-mpfr-sys",
+]
+
+[[package]]
 name = "kaspa-grpc-client"
 version = "2.1.0"
 dependencies = [
@@ -4214,9 +4223,7 @@ dependencies = [
  "cfg-if",
  "criterion",
  "faster-hex 0.9.0",
- "flint3-sys",
  "getrandom 0.3.4",
- "gmp-mpfr-sys",
  "hexplay",
  "indexmap 2.14.0",
  "itertools 0.13.0",
@@ -4224,6 +4231,7 @@ dependencies = [
  "kaspa-addresses",
  "kaspa-consensus-core",
  "kaspa-core",
+ "kaspa-flint-sys",
  "kaspa-hashes",
  "kaspa-r0-recursion-legacy",
  "kaspa-txscript-errors",

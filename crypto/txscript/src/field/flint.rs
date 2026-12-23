@@ -2,7 +2,7 @@
 //! reduction polynomial and three reusable buffers for the operands and result.
 
 use super::{FieldOp, MAX_MODULUS_BYTES};
-use flint3_sys::{self as flint, fmpz_mod_ctx_struct as Context, fmpz_mod_poly_struct as Polynomial};
+use kaspa_flint_sys::{self as flint, fmpz_mod_ctx_struct as Context, fmpz_mod_poly_struct as Polynomial};
 
 pub(super) struct Arithmetic {
     width: usize,
