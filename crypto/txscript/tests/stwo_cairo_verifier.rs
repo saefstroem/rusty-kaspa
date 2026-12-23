@@ -106,11 +106,13 @@ fn gen_pt(log: u32) -> Pt {
 fn e4(x: u32) -> Vec<u8> {
     x.to_le_bytes().to_vec()
 }
-fn eq_(q: Q) -> Vec<u8> {
-    q.iter().flat_map(|l| l.to_le_bytes()).collect()
+fn words<const N: usize>(values: [u32; N]) -> Vec<u8> {
+    values.into_iter().flat_map(u32::to_le_bytes).collect()
 }
-fn ept(p: Pt) -> Vec<u8> {
-    p.iter().flat_map(|l| l.to_le_bytes()).collect()
+// Hashes commit to Stwo's basis (1, i, u, iu), encoded directly with words().
+// For script arithmetic in (1, u, u², u³), substitute i = u² - 2.
+fn polynomial([a, b, c, d]: Q) -> Vec<u8> {
+    words([msub(a, madd(b, b)), msub(c, madd(d, d)), b, d])
 }
 
 fn arr(v: &Value) -> &Vec<Value> {
@@ -320,6 +322,37 @@ impl G {
         let w = self.st[n - 1].width.max(self.st[n - 2].width);
         self.op(code, 2, Some(w));
     }
+    fn coordinate(&mut self, name: &str, i: usize) {
+        self.pick(name);
+        self.substr(4 * i, 4 * (i + 1));
+    }
+    // [a, b, c, d] -> [a - 2b, c - 2d, b, d], as in polynomial().
+    fn flatten_qm31(&mut self) {
+        self.name("tower");
+        for i in [0, 2] {
+            self.coordinate("tower", i);
+            self.coordinate("tower", i + 1);
+            self.op(OpDup, 0, Some(4));
+            self.f(OpFieldAdd);
+            self.f(OpFieldSub);
+        }
+        self.cat();
+        for i in [1, 3] {
+            self.coordinate("tower", i);
+            self.cat();
+        }
+        self.drop_slot("tower");
+    }
+    fn read_qm31(&mut self, offset: usize) {
+        self.read(offset, 16);
+        self.flatten_qm31();
+    }
+    // The imaginary component consists of the odd powers of u.
+    fn imaginary(&mut self, name: &str) {
+        self.pick(name);
+        self.data(&words([0, u32::MAX, 0, u32::MAX]));
+        self.op(OpAnd, 2, Some(16));
+    }
     fn inv(&mut self, at: usize) {
         let w = self.top().width;
         self.read(at, w);
@@ -363,7 +396,7 @@ impl G {
     }
     fn widen(&mut self) {
         if self.top().width != 16 {
-            self.data(&eq_(ZERO));
+            self.data(&polynomial(ZERO));
             self.f(OpFieldAdd);
         }
     }
@@ -490,7 +523,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
 
     let mut pl = Payload::default();
 
-    let salt = pl.put(&eq_(qv(pf.p("channel_salt"))));
+    let salt = pl.put(&words(qv(pf.p("channel_salt"))));
     let trace_root = pl.put(&hv(pf.p("trace_root")));
     let interaction_root = pl.put(&hv(pf.p("interaction_root")));
     let composition_root = pl.put(&hv(pf.p("composition_root")));
@@ -498,23 +531,23 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     let interaction_nonce = pl.put(&nonce("interaction_pow_nonce"));
     let oods_nonce = pl.put(&nonce("oods_pow_nonce"));
     let claimed: Vec<Q> = arr(pf.p("claimed_sums")).iter().map(qv).collect();
-    let claimed_off = pl.put(&claimed.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
+    let claimed_off = pl.put(&claimed.iter().flat_map(|q| words(*q)).collect::<Vec<_>>());
 
     let oods_block = pl.b.len();
     let mut oods_offset: HashMap<(&str, usize), usize> = HashMap::new();
     for (key, name) in [("pre_at_oods", "pre"), ("trace_at_oods", "trace")] {
         for (k, v) in arr(pf.p(key)).iter().enumerate() {
-            oods_offset.insert((name, k), pl.put(&eq_(qv(v))));
+            oods_offset.insert((name, k), pl.put(&words(qv(v))));
         }
     }
     for k in 0..n_cols[2] {
         if !pf.p("int_at_prev")[k].is_null() {
-            oods_offset.insert(("intp", k), pl.put(&eq_(qv(&pf.p("int_at_prev")[k]))));
+            oods_offset.insert(("intp", k), pl.put(&words(qv(&pf.p("int_at_prev")[k]))));
         }
-        oods_offset.insert(("int", k), pl.put(&eq_(qv(&pf.p("int_at_oods")[k]))));
+        oods_offset.insert(("int", k), pl.put(&words(qv(&pf.p("int_at_oods")[k]))));
     }
     for (k, v) in arr(pf.p("comp_at_oods")).iter().enumerate() {
-        oods_offset.insert(("comp", k), pl.put(&eq_(qv(v))));
+        oods_offset.insert(("comp", k), pl.put(&words(qv(v))));
     }
     let oods_len = pl.b.len() - oods_block;
     let oods_val = |name: &str, k: usize, pl: &Payload| -> Q {
@@ -607,12 +640,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
 
     let fri_roots: Vec<usize> = arr(pf.p("fri_roots")).iter().map(|r| pl.put(&hv(r))).collect();
     let last_layer = qv(&pf.p("fri_last_layer")[0]);
-    let last_layer_off = pl.put(&eq_(last_layer));
+    let last_layer_off = pl.put(&words(last_layer));
     let fri_nonce = pl.put(&nonce("fri_pow_nonce"));
-    let logup_hints = pl.put(&logup_terms.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
-    let den_hint = pl.put(&eq_(qmul(qadd(ONE, oods_x), m(minv(2)))));
-    let d_hint = pl.put(&eq_(qinv(groups.iter().fold(ONE, |acc, g| qmul(acc, g.d)))));
-    let ir_hints = pl.put(&ir.iter().filter(|op| op["op"] == "hint").flat_map(|op| eq_(qv(&op["v"]))).collect::<Vec<_>>());
+    let logup_hints = pl.put(&logup_terms.iter().flat_map(|q| polynomial(*q)).collect::<Vec<_>>());
+    let den_hint = pl.put(&polynomial(qmul(qadd(ONE, oods_x), m(minv(2)))));
+    let d_hint = pl.put(&polynomial(qinv(groups.iter().fold(ONE, |acc, g| qmul(acc, g.d)))));
+    let ir_hints = pl.put(&ir.iter().filter(|op| op["op"] == "hint").flat_map(|op| polynomial(qv(&op["v"]))).collect::<Vec<_>>());
 
     let q_base = pl.b.len();
     let mut layout: Option<QueryLayout> = None;
@@ -646,7 +679,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             let num = qsub(qadd(qmul(g.a, m(qy)), g.b), qmul(g.d, *s));
             let den = qinv(qsub(qmul(g.d, m(qx)), qadd(qmul(g.e, m(qy)), g.f)));
             fri_input = qadd(fri_input, qmul(num, den));
-            deep.extend(eq_(den));
+            deep.extend(polynomial(den));
         }
         ql.deep = rel(pl.put(&deep));
         assert_eq!(fri_input, fri_input_expected[k], "native DEEP quotient, query {k}");
@@ -685,7 +718,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             let witness: Vec<Q> = arr(&pf.p("fri_witness")[l][k]).iter().map(qv).collect();
             let pos = (q >> shift) & ((1 << step) - 1);
             assert_eq!(witness[pos], cur, "native FRI coset check, query {k} layer {l}");
-            ql.fri_witness.push(rel(pl.put(&witness.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>())));
+            ql.fri_witness.push(rel(pl.put(&witness.iter().flat_map(|q| words(*q)).collect::<Vec<_>>())));
             ql.fri_path.push(rel(pl.put(&arr(&pf.p("fri_auth_paths")[l][k]).iter().flat_map(hv).collect::<Vec<_>>())));
 
             let mut values = witness;
@@ -735,17 +768,17 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     ctx.extend_from_slice(&pl.b[trace_root..trace_root + 96]);
     ctx.extend_from_slice(&pl.b[fri_roots[0]..fri_roots[0] + 32 * n_layers]);
     let c_last = ctx.len();
-    ctx.extend(eq_(last_layer));
+    ctx.extend(words(last_layer));
     let c_oqc = ctx.len();
-    ctx.extend(eq_(oqc));
+    ctx.extend(polynomial(oqc));
     let c_alpha = ctx.len();
     for (_, a) in &alphas {
-        ctx.extend(eq_(*a));
+        ctx.extend(polynomial(*a));
     }
     let c_groups = ctx.len();
     for grp in &groups {
         for v in [grp.d, grp.e, grp.f, grp.a, grp.b] {
-            ctx.extend(eq_(v));
+            ctx.extend(polynomial(v));
         }
     }
     let c_pos = ctx.len();
@@ -761,7 +794,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
 
     let mut g = G::new(debug, &[]);
-    define_m31_tower(&mut g);
+    define_qm31(&mut g);
     g.data(&root_bytes);
     g.name("root");
     g.data(&output);
@@ -813,6 +846,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
         }
         g.drop_slot("H");
+        g.flatten_qm31();
     };
     let pow = |g: &mut G, n_draws: &mut u32, bits: u32, nonce_off: usize| {
         g.data(&POW_PREFIX.to_le_bytes());
@@ -862,8 +896,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.name("z");
     draw_qm31(&mut g, &mut n_draws);
     g.name("alpha");
-    g.expect("z", &eq_(z));
-    g.expect("alpha", &eq_(alpha));
+    g.expect("z", &polynomial(z));
+    g.expect("alpha", &polynomial(alpha));
 
     g.pick("alpha");
     g.pick("alpha");
@@ -873,7 +907,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.pick("alpha");
     g.f(OpFieldMul);
     g.name("a3");
-    g.data(&eq_(ZERO));
+    g.data(&polynomial(ZERO));
     g.name("sum");
     for i in 0..9usize {
         g.data(&e4(GATE_RELATION_ID));
@@ -906,12 +940,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     }
     for c in 0..claimed.len() {
         g.take("sum");
-        g.read(claimed_off + 16 * c, 16);
+        g.read_qm31(claimed_off + 16 * c);
         g.f(OpFieldAdd);
         g.name("sum");
     }
     g.take("sum");
-    g.data(&eq_(ZERO));
+    g.data(&polynomial(ZERO));
     g.check("logup sum");
     g.drop_slot("a2");
     g.drop_slot("a3");
@@ -933,11 +967,11 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.f(OpFieldMul);
     g.name("t2");
     g.pick("t2");
-    g.data(&eq_(ONE));
+    g.data(&polynomial(ONE));
     g.f(OpFieldAdd);
     g.inv(den_hint);
     g.name("den_inv");
-    g.data(&eq_(ONE));
+    g.data(&polynomial(ONE));
     g.take("t2");
     g.f(OpFieldSub);
     g.pick("den_inv");
@@ -949,8 +983,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.take("den_inv");
     g.f(OpFieldMul);
     g.name("py");
-    g.expect("px", &eq_(oods_x));
-    g.expect("py", &eq_(oods_y));
+    g.expect("px", &polynomial(oods_x));
+    g.expect("py", &polynomial(oods_y));
     g.read(oods_block, oods_len);
     mix(&mut g, &mut n_draws);
 
@@ -960,13 +994,13 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.section("composition check (translated circuit gates)");
     draw_qm31(&mut g, &mut n_draws);
     g.name("oqc");
-    g.expect("oqc", &eq_(oqc));
+    g.expect("oqc", &polynomial(oqc));
     for (l, &root) in fri_roots.iter().enumerate() {
         g.read(root, 32);
         mix(&mut g, &mut n_draws);
         draw_qm31(&mut g, &mut n_draws);
         g.name(&format!("fa{l}_0"));
-        g.expect(&format!("fa{l}_0"), &eq_(fri_alphas[l]));
+        g.expect(&format!("fa{l}_0"), &polynomial(fri_alphas[l]));
         for f in 1..steps[l] {
             g.pick(&format!("fa{l}_{}", f - 1));
             g.op(OpDup, 0, Some(16));
@@ -1030,10 +1064,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
         }
         for (src, dst) in [("gy", "d"), ("gx", "e")] {
-            g.data(&[0; 8]);
-            g.pick(&format!("{src}{gi}"));
-            g.substr(8, 16);
-            g.cat();
+            g.imaginary(&format!("{src}{gi}"));
             g.name(&format!("{dst}{gi}"));
         }
         g.pick(&format!("d{gi}"));
@@ -1044,12 +1075,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.f(OpFieldMul);
         g.f(OpFieldSub);
         g.name(&format!("f{gi}"));
-        g.data(&eq_(ZERO));
+        g.data(&polynomial(ZERO));
         g.name(&format!("a{gi}"));
-        g.data(&eq_(ZERO));
+        g.data(&polynomial(ZERO));
         g.name(&format!("mv{gi}"));
     }
-    g.data(&eq_([0, 0, P - 2, 0]));
+    g.data(&polynomial([0, 0, P - 2, 0]));
     g.name("p");
     for (i, r) in responses.iter().enumerate() {
         if i > 0 {
@@ -1058,13 +1089,10 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.f(OpFieldMul);
             g.name("p");
         }
-        g.read(oods_block + (r.oods_offset - oods_block), 16);
+        g.read_qm31(r.oods_offset);
         g.name("v");
         g.take(&format!("a{}", r.group));
-        g.data(&[0; 8]);
-        g.pick("v");
-        g.substr(8, 16);
-        g.cat();
+        g.imaginary("v");
         g.pick("p");
         g.f(OpFieldMul);
         g.f(OpFieldAdd);
@@ -1088,7 +1116,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.name(&format!("b{gi}"));
         g.drop_slot(&format!("gx{gi}"));
     }
-    g.data(&eq_(ONE));
+    g.data(&polynomial(ONE));
     for gi in 0..groups.len() {
         g.pick(&format!("d{gi}"));
         g.f(OpFieldMul);
@@ -1153,15 +1181,16 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     exps.remove(&0);
     let pw = |e: usize| format!("oqc^{e}");
     let emit_query = |g: &mut G, k: usize, qb: usize| {
+        define_cm31(g);
         g.read(c_pos + 4 * k, 4);
         g.name("q");
-        g.data(&ept(gen_pt(log_n + 1)));
+        g.data(&words(gen_pt(log_n + 1)));
         g.name("P");
         for i in 1..log_n {
             g.bit("q", i);
             g.iff(|g| {
                 g.take("P");
-                g.data(&ept(gen_pt(i)));
+                g.data(&words(gen_pt(i)));
                 g.f(OpFieldMul);
                 g.name("P");
             });
@@ -1170,7 +1199,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.iff(|g| conj_top(g, "P"));
         if debug {
             g.pick("P");
-            g.data(&ept([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
+            g.data(&words([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
             g.check("query point");
         }
 
@@ -1193,7 +1222,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.pick("P");
         g.substr(4, 8);
         g.name("qy");
-        g.data(&eq_(ZERO));
+        define_qm31(g);
+        g.data(&polynomial(ZERO));
         g.name("cur");
         for (gi, samples) in group_samples.iter().enumerate() {
             let &(mut e, off) = samples.last().unwrap();
@@ -1240,7 +1270,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.drop_slot("qy");
         if debug {
             g.pick("cur");
-            g.data(&eq_(fri_input_expected[k]));
+            g.data(&polynomial(fri_input_expected[k]));
             g.check("FRI input");
         }
 
@@ -1249,6 +1279,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         let mut shift = 0u32;
         let mut n_doubles = 0;
         for (l, &step) in steps.iter().enumerate() {
+            define_cm31(g);
             if l == 0 {
                 g.bit("q", 0);
                 g.iff(|g| conj_top(g, "B"));
@@ -1256,7 +1287,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.bit("q", i);
                     g.iff(|g| {
                         g.take("B");
-                        g.data(&ept(conj(gen_pt(i))));
+                        g.data(&words(conj(gen_pt(i))));
                         g.f(OpFieldMul);
                         g.name("B");
                     });
@@ -1276,7 +1307,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.bit("q", shift + i);
                     g.iff(|g| {
                         g.take("B");
-                        g.data(&ept(conj(gen_pt(i + 1))));
+                        g.data(&words(conj(gen_pt(i + 1))));
                         g.f(OpFieldMul);
                         g.name("B");
                     });
@@ -1284,6 +1315,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
             n_doubles = if l == 0 { step - 1 } else { step };
             emit_twiddles(g, step, l == 0, qb + ql.tw[l]);
+            define_qm31(g);
 
             g.pick("q");
             if shift > 0 {
@@ -1297,6 +1329,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.num((qb + ql.fri_witness[l]) as i64);
             g.op(OpAdd, 2, Some(0));
             g.read_dyn(16);
+            g.flatten_qm31();
             g.take("cur");
             g.check("FRI coset value");
 
@@ -1326,7 +1359,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.check(&format!("FRI layer {l} root"));
 
             for j in 0..n {
-                g.read(qb + ql.fri_witness[l] + 16 * j, 16);
+                g.read_qm31(qb + ql.fri_witness[l] + 16 * j);
             }
             let mut len = n;
             for f in 0..step as usize {
@@ -1357,7 +1390,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             drop_twiddles(g);
             shift += step;
         }
-        g.read(c_last, 16);
+        g.read_qm31(c_last);
         g.take("cur");
         g.check("FRI last layer");
         g.drop_slot("B");
@@ -1368,7 +1401,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         .iter()
         .map(|batch| {
             let mut g = G::new(debug, &[]);
-            define_m31_tower(&mut g);
+            define_qm31(&mut g);
             g.data(&digest);
             g.name("T");
             g.read(0, ctx.len());
@@ -1400,7 +1433,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.drop_slot(&pw(1 << b));
                 }
             }
-            g.data(&eq_([0, 0, P - 2, 0]));
+            g.data(&polynomial([0, 0, P - 2, 0]));
             g.name("p0");
             for (i, (n, _)) in alphas.iter().enumerate() {
                 g.read(c_alpha + 16 * i, 16);
@@ -1523,7 +1556,7 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool, mut at: usize) {
     g.name("hc0");
     for i in 1..n_pts {
         g.pick(&format!("hc{}", i - 1));
-        g.data(&ept(generator));
+        g.data(&words(generator));
         g.f(OpFieldMul);
         g.name(&format!("hc{i}"));
     }
@@ -1612,17 +1645,15 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
             let c = qv(c);
             if c[1..] == [0; 3] {
                 g.data(&e4(c[0]));
-            } else if c[2..] == [0; 2] {
-                g.data(&ept([c[0], c[1]]));
             } else {
-                g.data(&eq_(c));
+                g.data(&polynomial(c));
             }
         } else {
             let name = r["i"].as_str().unwrap();
             let k = r["k"].as_u64().unwrap() as usize;
             match name {
-                "pre" | "trace" | "int" | "intp" | "comp" => g.read(oods_offset[&(name, k)], 16),
-                "cs" => g.read(claimed_off + 16 * k, 16),
+                "pre" | "trace" | "int" | "intp" | "comp" => g.read_qm31(oods_offset[&(name, k)]),
+                "cs" => g.read_qm31(claimed_off + 16 * k),
                 _ => g.pick(name),
             }
         }
@@ -1678,15 +1709,27 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
 }
 
 fn pointwise_mul(g: &mut G) {
-    g.widen();
-    g.name("pb");
-    g.widen();
-    g.name("pa");
+    // Pointwise gates act on Stwo coordinates. Undo the basis change first.
+    for name in ["pb", "pa"] {
+        g.widen();
+        g.name("poly");
+        for i in 0..2 {
+            g.coordinate("poly", i);
+            g.coordinate("poly", i + 2);
+            g.op(OpDup, 0, Some(4));
+            g.f(OpFieldAdd);
+            g.f(OpFieldAdd);
+            g.coordinate("poly", i + 2);
+            g.cat();
+        }
+        g.cat();
+        g.drop_slot("poly");
+        g.name(name);
+        g.swap();
+    }
     for c in 0..4 {
-        g.pick("pa");
-        g.substr(4 * c, 4 * c + 4);
-        g.pick("pb");
-        g.substr(4 * c, 4 * c + 4);
+        g.coordinate("pa", c);
+        g.coordinate("pb", c);
         g.f(OpFieldMul);
         if c > 0 {
             g.cat();
@@ -1694,11 +1737,20 @@ fn pointwise_mul(g: &mut G) {
     }
     g.drop_slot("pa");
     g.drop_slot("pb");
+    g.flatten_qm31();
 }
 
-fn define_m31_tower(g: &mut G) {
+fn define_cm31(g: &mut G) {
+    // Circle points use i² + 1 = 0.
     g.data(&e4(P));
-    g.data(&[&[2u8][..], &e4(P - 1), &e4(0), &[2], &e4(2), &e4(1), &e4(0), &e4(0)].concat());
+    g.data(&words([1, 0]));
+    g.op(OpFieldDefine, 2, None);
+}
+
+fn define_qm31(g: &mut G) {
+    // (u² - 2)² + 1 = u⁴ - 4u² + 5.
+    g.data(&e4(P));
+    g.data(&words([5, 0, P - 4, 0]));
     g.op(OpFieldDefine, 2, None);
 }
 
@@ -1918,6 +1970,23 @@ pub fn load_proof() -> Proof {
         None => include_str!("../test-data/stwo/recursion_proof_b1_q70.json").to_string(),
     };
     Proof { j: serde_json::from_str(&json).unwrap() }
+}
+
+#[test]
+fn pointwise_gate_multiplies_stwo_coordinates() {
+    use kaspa_consensus_core::tx::PopulatedTransaction;
+
+    let mut g = G::new(false, &[]);
+    define_qm31(&mut g);
+    g.data(&polynomial([1, 2, 3, 4]));
+    g.data(&polynomial([5, 6, 7, 8]));
+    pointwise_mul(&mut g);
+    g.data(&polynomial([5, 12, 21, 32]));
+    g.op(OpEqual, 2, Some(0));
+
+    let reused = SigHashReusedValuesUnsync::new();
+    let cache = Cache::new(1);
+    TxScriptEngine::<PopulatedTransaction, _>::from_script(&g.s, &reused, &cache, Default::default()).execute().unwrap();
 }
 
 #[test]

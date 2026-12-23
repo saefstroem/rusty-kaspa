@@ -40,21 +40,31 @@ fn fq(x: &Fq) -> Vec<u8> {
     b.resize(32, 0);
     b
 }
+
+// Arkworks uses i² = -1, v³ = 9 + i and w² = v. In the script's
+// polynomial basis, i = w⁶ - 9, so a + bi becomes (a - 9b) + b w⁶.
 fn fq2(x: &Fq2) -> Vec<u8> {
-    [fq(&x.c0), fq(&x.c1)].concat()
+    fq12(&Fq12::new(Fq6::new(*x, Fq2::zero(), Fq2::zero()), Fq6::zero()))
 }
-fn fq6(x: &Fq6) -> Vec<u8> {
-    [fq2(&x.c0), fq2(&x.c1), fq2(&x.c2)].concat()
-}
+
 fn fq12(x: &Fq12) -> Vec<u8> {
-    [fq6(&x.c0), fq6(&x.c1)].concat()
+    let terms = [x.c0.c0, x.c1.c0, x.c0.c1, x.c1.c1, x.c0.c2, x.c1.c2];
+    let mut coefficients = [Fq::zero(); 12];
+    for (i, term) in terms.iter().enumerate() {
+        coefficients[i] = term.c0 - Fq::from(9u8) * term.c1;
+        coefficients[i + 6] = term.c1;
+    }
+    coefficients.iter().flat_map(fq).collect()
 }
+
 fn decode(b: &[u8]) -> Fq12 {
-    let mut b = b.to_vec();
-    b.resize(384, 0);
-    let e: Vec<Fq> = b.chunks(32).map(Fq::from_le_bytes_mod_order).collect();
-    let f2 = |i: usize| Fq2::new(e[i], e[i + 1]);
-    Fq12::new(Fq6::new(f2(0), f2(2), f2(4)), Fq6::new(f2(6), f2(8), f2(10)))
+    if b.len() == 32 {
+        return Fq12::from_base_prime_field(Fq::from_le_bytes_mod_order(b));
+    }
+    assert_eq!(b.len(), 384);
+    let coefficients: Vec<Fq> = b.chunks_exact(32).map(Fq::from_le_bytes_mod_order).collect();
+    let term = |i: usize| Fq2::new(coefficients[i] + Fq::from(9u8) * coefficients[i + 6], coefficients[i + 6]);
+    Fq12::new(Fq6::new(term(0), term(2), term(4)), Fq6::new(term(1), term(3), term(5)))
 }
 
 type V = usize;
@@ -118,8 +128,8 @@ impl Prog {
         } else {
             x * y
         };
-        let w = self.val[a].len().max(self.val[b].len());
-        self.emit(Ins::Op(code, a, b), fq12(&r)[..w].to_vec())
+        let scalar = self.val[a].len() == 32 && self.val[b].len() == 32;
+        self.emit(Ins::Op(code, a, b), if scalar { fq(&r.c0.c0.c0) } else { fq12(&r) })
     }
     fn add(&mut self, a: V, b: V) -> V {
         self.op(OpFieldAdd, a, b)
@@ -169,12 +179,12 @@ impl Prog {
     fn checkpoint(&mut self, a: V, label: &str) {
         self.emit(Ins::Checkpoint(a, label.to_string()), vec![]);
     }
-    fn widen2(&mut self, a: V) -> V {
-        if self.val[a].len() == 64 {
-            return a;
-        }
-        let zero = self.c(vec![0; 64]);
-        self.add(a, zero)
+    fn read_fq2(&mut self, at: usize) -> V {
+        let real = self.read(at, 32);
+        let imaginary = self.read(at + 32, 32);
+        let i = self.c(fq2(&Fq2::new(Fq::zero(), Fq::one())));
+        let term = self.mul(imaginary, i);
+        self.add(real, term)
     }
 }
 
@@ -210,23 +220,6 @@ fn push_num(s: &mut Vec<u8>, n: i64) {
     }
 }
 
-fn field_definition() -> (Vec<u8>, Vec<u8>) {
-    use ark_ff::{Fp2Config, Fp6Config, Fp12Config};
-    let levels = [
-        vec![2],
-        fq(&ark_bn254::Fq2Config::NONRESIDUE),
-        vec![0; 32],
-        vec![3],
-        fq2(&ark_bn254::Fq6Config::NONRESIDUE),
-        vec![0; 128],
-        vec![2],
-        fq6(&ark_bn254::Fq12Config::NONRESIDUE),
-        vec![0; 192],
-    ]
-    .concat();
-    (Fq::MODULUS.to_bytes_le(), levels)
-}
-
 fn compile(p: &Prog, debug: bool) -> (Vec<u8>, Vec<String>, usize) {
     let mut last = vec![None; p.ins.len()];
     for (i, ins) in p.ins.iter().enumerate() {
@@ -234,10 +227,13 @@ fn compile(p: &Prog, debug: bool) -> (Vec<u8>, Vec<String>, usize) {
             last[v] = Some(i);
         }
     }
-    let (fp, levels) = field_definition();
+    // (w⁶ - 9)² + 1 = w¹² - 18w⁶ + 82. The leading coefficient is implicit.
+    let mut polynomial = [Fq::zero(); 12];
+    polynomial[0] = Fq::from(82u8);
+    polynomial[6] = -Fq::from(18u8);
     let mut s = vec![];
-    push_data(&mut s, &fp);
-    push_data(&mut s, &levels);
+    push_data(&mut s, &Fq::MODULUS.to_bytes_le());
+    push_data(&mut s, &polynomial.iter().flat_map(fq).collect::<Vec<_>>());
     s.push(OpFieldDefine);
     let mut labels = vec![];
     let mut st: Vec<V> = vec![];
@@ -492,56 +488,44 @@ fn add_step(p: &mut Prog, r: &mut Point, qx: V, qy: V) -> Line {
     [lambda, neg_theta, j]
 }
 
-fn ell(p: &mut Prog, f: V, [c0, c1, c2]: Line, px: V, py: V) -> V {
-    let c0 = p.mul(c0, py);
-    let c0 = p.widen2(c0);
-    let c1 = p.mul(c1, px);
-    let c1 = p.widen2(c1);
-    let c2 = p.widen2(c2);
-    let mut l = c0;
-    for part in [None, None, Some(c1), Some(c2), None] {
-        let part = part.unwrap_or_else(|| p.c(vec![0; 64]));
-        l = p.cat(l, part);
-    }
-    p.mul(f, l)
+fn monomial(power: usize) -> Vec<u8> {
+    let mut bytes = vec![0; 384];
+    bytes[32 * power] = 1;
+    bytes
 }
 
-fn conj2(p: &mut Prog, a: V) -> V {
-    let lo = p.substr(a, 0, 32);
-    let hi = p.substr(a, 32, 64);
-    let hi = p.neg(hi);
-    p.cat(lo, hi)
+fn ell(p: &mut Prog, f: V, [c0, c1, c2]: Line, px: V, py: V, [w, w3]: [V; 2]) -> V {
+    // The line evaluation is c0·py + c1·px·w + c2·w³.
+    let c0 = p.mul(c0, py);
+    let c1 = p.mul(c1, px);
+    let linear = p.mul(c1, w);
+    let cubic = p.mul(c2, w3);
+    let line = p.add(c0, linear);
+    let line = p.add(line, cubic);
+    p.mul(f, line)
 }
 
 fn cyclotomic_inverse(p: &mut Prog, f: V) -> V {
-    let lo = p.substr(f, 0, 192);
-    let hi = p.substr(f, 192, 384);
-    let hi = p.neg(hi);
-    p.cat(lo, hi)
+    frobenius(p, f, 6)
 }
 
 fn frobenius(p: &mut Prog, f: V, power: usize) -> V {
-    let mut out: Option<V> = None;
-    for i in 0..6 {
-        let mut unit = vec![0u8; 384];
-        unit[64 * i..64 * i + 64].copy_from_slice(&fq2(&Fq2::one()));
-        let image = fq12(&decode(&unit).frobenius_map(power));
-        assert!(image.iter().enumerate().all(|(k, &b)| b == 0 || (64 * i..64 * i + 64).contains(&k)));
-        let mut chunk = p.substr(f, 64 * i, 64 * i + 64);
-        if power % 2 == 1 {
-            chunk = conj2(p, chunk);
+    // Frobenius is Fq-linear. Compute the image of each basis monomial
+    // once at script generation, then apply the resulting sparse matrix.
+    let zero = p.c(fq(&Fq::zero()));
+    let mut out = [zero; 12];
+    for i in 0..12 {
+        let image = fq12(&decode(&monomial(i)).frobenius_map(power));
+        let coefficient = p.substr(f, 32 * i, 32 * (i + 1));
+        for (slot, factor) in out.iter_mut().zip(image.chunks_exact(32)) {
+            if factor.iter().any(|&b| b != 0) {
+                let factor = p.c(factor.to_vec());
+                let term = p.mul(coefficient, factor);
+                *slot = p.add(*slot, term);
+            }
         }
-        let k = &image[64 * i..64 * i + 64];
-        if k != fq2(&Fq2::one()) {
-            let k = p.c(k.to_vec());
-            chunk = p.mul(chunk, k);
-        }
-        out = Some(match out {
-            None => chunk,
-            Some(acc) => p.cat(acc, chunk),
-        });
     }
-    out.unwrap()
+    out.into_iter().reduce(|a, b| p.cat(a, b)).unwrap()
 }
 
 fn exp_by_neg_x(p: &mut Prog, f: V) -> V {
@@ -609,7 +593,7 @@ fn next_line(p: &mut Prog, side: &mut G2Side, add: Option<(V, V)>, two_inv: V, c
 fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, V) {
     let pvk = prepare_verifying_key(vk);
     let (ax, ay) = (p.read(0, 32), p.read(32, 32));
-    let (bx, by) = (p.read(64, 64), p.read(128, 64));
+    let (bx, by) = (p.read_fq2(64), p.read_fq2(128));
     let (cx, cy) = (p.read(192, 32), p.read(224, 32));
     let scalars: Vec<V> = (0..vk.gamma_abc_g1.len() - 1).map(|i| p.read(256 + 32 * i, 32)).collect();
     let three = p.c(fq(&Fq::from(3u8)));
@@ -633,6 +617,7 @@ fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, 
     ];
     let mut b_lines = vec![];
     let mut f = p.c(fq12(&Fq12::one()));
+    let line_basis = [p.c(monomial(1)), p.c(monomial(3))];
     let count = BnParams::ATE_LOOP_COUNT;
     for i in (1..count.len()).rev() {
         if i != count.len() - 1 {
@@ -643,7 +628,7 @@ fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, 
             if matches!(side, G2Side::Variable(_)) {
                 b_lines.push(line);
             }
-            f = ell(p, f, line, *px, *py);
+            f = ell(p, f, line, *px, *py, line_basis);
         }
         let bit = count[i - 1];
         if bit == 1 || bit == -1 {
@@ -653,23 +638,23 @@ fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, 
                 if matches!(side, G2Side::Variable(_)) {
                     b_lines.push(line);
                 }
-                f = ell(p, f, line, *px, *py);
+                f = ell(p, f, line, *px, *py, line_basis);
             }
         }
     }
     let q1 = {
-        let x = conj2(p, bx);
+        let x = frobenius(p, bx, 1);
         let kx = p.c(fq2(&BnParams::TWIST_MUL_BY_Q_X));
         let x = p.mul(x, kx);
-        let y = conj2(p, by);
+        let y = frobenius(p, by, 1);
         let ky = p.c(fq2(&BnParams::TWIST_MUL_BY_Q_Y));
         (x, p.mul(y, ky))
     };
     let q2 = {
-        let x = conj2(p, q1.0);
+        let x = frobenius(p, q1.0, 1);
         let kx = p.c(fq2(&BnParams::TWIST_MUL_BY_Q_X));
         let x = p.mul(x, kx);
-        let y = conj2(p, q1.1);
+        let y = frobenius(p, q1.1, 1);
         let ky = p.c(fq2(&BnParams::TWIST_MUL_BY_Q_Y));
         let y = p.mul(y, ky);
         (x, p.neg(y))
@@ -680,7 +665,7 @@ fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, 
             if matches!(side, G2Side::Variable(_)) {
                 b_lines.push(line);
             }
-            f = ell(p, f, line, *px, *py);
+            f = ell(p, f, line, *px, *py, line_basis);
         }
     }
     let expected: Vec<_> = G2Prepared::<BnParams>::from(*b_native).ell_coeffs;
@@ -697,7 +682,8 @@ fn verifier(p: &mut Prog, vk: &VerifyingKey<Bn254>, b_native: &G2Affine) -> (V, 
 }
 
 fn payload(proof: &Proof<Bn254>, inputs: &[Vec<u8>]) -> Vec<u8> {
-    [fq(&proof.a.x), fq(&proof.a.y), fq2(&proof.b.x), fq2(&proof.b.y), fq(&proof.c.x), fq(&proof.c.y), inputs.concat()].concat()
+    let pair = |x: &Fq2| [fq(&x.c0), fq(&x.c1)].concat();
+    [fq(&proof.a.x), fq(&proof.a.y), pair(&proof.b.x), pair(&proof.b.y), fq(&proof.c.x), fq(&proof.c.y), inputs.concat()].concat()
 }
 
 fn build(vk: &VerifyingKey<Bn254>, proof: &Proof<Bn254>, inputs: &[Vec<u8>]) -> Prog {

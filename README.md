@@ -23,7 +23,7 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
   1. Install general prerequisites
 
       ```bash
-      sudo apt install curl git build-essential libssl-dev pkg-config
+      sudo apt install curl git build-essential libssl-dev pkg-config autoconf automake libtool m4
       ```
 
   2. Install Protobuf (required for gRPC)
@@ -102,9 +102,9 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
   <summary>Building on Mac OS</summary>
 
 
-  1. Install Protobuf (required for gRPC)
+  1. Install Protobuf for gRPC and GNU Autotools for FLINT
       ```bash
-      brew install protobuf
+      brew install protobuf autoconf automake libtool m4
       ```
   2. Install llvm.
 

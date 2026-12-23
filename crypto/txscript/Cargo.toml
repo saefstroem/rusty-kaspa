@@ -25,7 +25,6 @@ ark-serialize.workspace = true
 ark-snark.workspace = true
 blake2.workspace = true
 blake2b_simd.workspace = true
-crypto-bigint.workspace = true
 blake3.workspace = true
 borsh.workspace = true
 cfg-if.workspace = true
@@ -56,6 +55,17 @@ smallvec.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
 workflow-wasm.workspace = true
+
+# FLINT's bundled bindings assume 64-bit limbs and pthreads.
+[target.'cfg(all(unix, target_pointer_width = "64"))'.dependencies]
+flint3-sys.workspace = true
+
+# The Linux release uses the musl cross-compiler from musl-toolchain/build.sh.
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+gmp-mpfr-sys = { workspace = true, features = ["force-cross"] }
+
+[target.'cfg(not(all(unix, target_pointer_width = "64")))'.dependencies]
+num-bigint.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom_03 = { workspace = true, features = ["wasm_js"] }

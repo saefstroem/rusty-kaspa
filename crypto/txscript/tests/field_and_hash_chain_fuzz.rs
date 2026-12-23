@@ -24,18 +24,25 @@ fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
 
 struct Defined {
     p: BigUint,
-    w: usize,
-    degrees: Vec<usize>,
+    width: usize,
+    degree: usize,
 }
 
-fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
-    (0..d)
-        .flat_map(|_| {
-            let mut b = (BigUint::from_bytes_le(&bytes(rng, f.w + 8)) % &f.p).to_bytes_le();
-            b.resize(f.w, 0);
-            b
-        })
-        .collect()
+impl Defined {
+    fn coefficients(&self, rng: &mut StdRng, count: usize) -> Vec<u8> {
+        let mut result = vec![0; self.width * count];
+        for chunk in result.chunks_exact_mut(self.width) {
+            let value = BigUint::from_bytes_le(&bytes(rng, self.width + 8)) % &self.p;
+            let encoded = value.to_bytes_le();
+            chunk[..encoded.len()].copy_from_slice(&encoded);
+        }
+        result
+    }
+
+    fn operand(&self, rng: &mut StdRng) -> Vec<u8> {
+        let count = if rng.gen_bool(0.5) { 1 } else { self.degree };
+        self.coefficients(rng, count)
+    }
 }
 
 fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
@@ -61,34 +68,28 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
             BigUint::from_bytes_le(&bytes(rng, n))
         }
     };
-    push(s, &p.to_bytes_le());
-    // OpFieldDefine accepts an odd modulus from 3 to 4096 bits.
-    if !p.bit(0) || p < BigUint::from(3u8) || p.bits() > 4096 {
+    let mut modulus = p.to_bytes_le();
+    if rng.gen_bool(0.05) {
+        modulus.push(0);
+    }
+    push(s, &modulus);
+    // OpFieldDefine accepts minimally encoded moduli from 2 through 2^4096 - 1.
+    if p < BigUint::from(2u8) || p.bits() > 4096 || modulus.last() == Some(&0) {
         push(s, &[]);
         s.push(OpFieldDefine);
         return None;
     }
-    let w = ((&p - 1u8).bits() as usize).div_ceil(8).max(1);
-    let mut f = Defined { p, w, degrees: vec![1] };
-    let mut levels = vec![];
-    while rng.gen_bool(0.5) {
-        let d = *f.degrees.last().unwrap();
-        let k = rng.gen_range(2..=4usize);
-        if d * k > 16 {
-            break;
-        }
-        levels.push(k as u8);
-        levels.extend(element(rng, &f, d * k));
-        f.degrees.push(d * k);
-    }
+    let width = modulus.len();
+    let degree = if rng.gen_bool(0.5) { 1 } else { rng.gen_range(2..=16) };
+    let field = Defined { p, width, degree };
+    let mut polynomial = if degree == 1 { vec![] } else { field.coefficients(rng, degree) };
     if rng.gen_bool(0.1) {
-        let cut = rng.gen_range(0..=levels.len());
-        levels.truncate(cut);
-        levels.push(rng.r#gen());
+        // A single coefficient is invalid for both scalars and extensions.
+        polynomial = bytes(rng, width);
     }
-    push(s, &levels);
+    push(s, &polynomial);
     s.push(OpFieldDefine);
-    Some(f)
+    Some(field)
 }
 
 fn structured_script(rng: &mut StdRng) -> Vec<u8> {
@@ -114,8 +115,7 @@ fn structured_script(rng: &mut StdRng) -> Vec<u8> {
             continue;
         }
         for _ in 0..2 {
-            let d = f.degrees[rng.gen_range(0..f.degrees.len())];
-            push(&mut s, &element(rng, &f, d));
+            push(&mut s, &f.operand(rng));
         }
         s.push([OpFieldAdd, OpFieldSub, OpFieldMul][rng.gen_range(0..3)]);
         if rng.gen_bool(0.3) {
@@ -137,11 +137,7 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
         match rng.gen_range(0..14) {
             0 => field = define(rng, &mut s),
             1..=3 => match (&field, rng.gen_bool(0.8)) {
-                (Some(f), true) => {
-                    let d = f.degrees[rng.gen_range(0..f.degrees.len())];
-                    let e = element(rng, f, d);
-                    push(&mut s, &e);
-                }
+                (Some(f), true) => push(&mut s, &f.operand(rng)),
                 _ => {
                     let n = [0, 1, 2, 3, 4, 5, 8, 9, 12, 16, 24, 32, 33, 48, 64, 128, 200][rng.gen_range(0..17)];
                     let b = bytes(rng, n);
