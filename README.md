@@ -90,7 +90,9 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
       ```bash
       rustup target add wasm32-unknown-unknown
       ```
-  7. Clone the repo
+  7. For native x64 builds, install Visual Studio 2022 Build Tools with **Desktop development with C++**.
+
+  8. Clone the repo
       ```bash
       git clone https://github.com/kaspanet/rusty-kaspa
       cd rusty-kaspa

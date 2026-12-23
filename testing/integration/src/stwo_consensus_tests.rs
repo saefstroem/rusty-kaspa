@@ -72,16 +72,17 @@ async fn stwo_proof_verifies_in_parallel_blocks() {
         })
         .collect();
 
-    let overfull = consensus.add_utxo_valid_block_with_parents(id(), vec![start_block], middle[1..4].to_vec()).await;
+    // Each five-query transaction consumes over half the block's compute budget.
+    let overfull = consensus.add_utxo_valid_block_with_parents(id(), vec![start_block], middle[1..3].to_vec()).await;
     assert!(
-        matches!(overfull, Err(RuleError::ExceedsComputeMassLimit(..) | RuleError::ExceedsTransientMassLimit(..))),
-        "three query transactions must exceed one block's mass limit: {overfull:?}"
+        matches!(overfull, Err(RuleError::ExceedsComputeMassLimit(..))),
+        "two query transactions must exceed one block's compute mass limit: {overfull:?}"
     );
 
     let mut siblings = vec![];
-    for pair in middle.chunks(2) {
+    for tx in &middle {
         let hash = id();
-        let status = consensus.add_utxo_valid_block_with_parents(hash, vec![start_block], pair.to_vec()).await;
+        let status = consensus.add_utxo_valid_block_with_parents(hash, vec![start_block], vec![tx.clone()]).await;
         assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "parallel block: {status:?}");
         siblings.push(hash);
     }

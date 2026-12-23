@@ -20,6 +20,9 @@ use kaspa_txscript::{
 use kaspa_txscript_errors::TxScriptError;
 use serde_json::Value;
 
+#[path = "stwo_cairo_verifier/benchmark.rs"]
+mod benchmark;
+
 const WIDTH: usize = 5;
 pub const VALUE: u64 = 1_000_000_000;
 pub const FEE: u64 = 50_000_000;
@@ -106,11 +109,8 @@ fn gen_pt(log: u32) -> Pt {
 fn e4(x: u32) -> Vec<u8> {
     x.to_le_bytes().to_vec()
 }
-fn eq_(q: Q) -> Vec<u8> {
-    q.iter().flat_map(|l| l.to_le_bytes()).collect()
-}
-fn ept(p: Pt) -> Vec<u8> {
-    p.iter().flat_map(|l| l.to_le_bytes()).collect()
+fn words<const N: usize>(values: [u32; N]) -> Vec<u8> {
+    values.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
 fn arr(v: &Value) -> &Vec<Value> {
@@ -320,6 +320,17 @@ impl G {
         let w = self.st[n - 1].width.max(self.st[n - 2].width);
         self.op(code, 2, Some(w));
     }
+    fn coordinate(&mut self, name: &str, i: usize) {
+        self.pick(name);
+        self.substr(4 * i, 4 * (i + 1));
+    }
+    // Keep just the u and iu coordinates of a QM31 element.
+    fn imaginary(&mut self, name: &str) {
+        self.data(&[0; 8]);
+        self.pick(name);
+        self.substr(8, 16);
+        self.cat();
+    }
     fn inv(&mut self, at: usize) {
         let w = self.top().width;
         self.read(at, w);
@@ -363,7 +374,7 @@ impl G {
     }
     fn widen(&mut self) {
         if self.top().width != 16 {
-            self.data(&eq_(ZERO));
+            self.data(&words(ZERO));
             self.f(OpFieldAdd);
         }
     }
@@ -471,7 +482,28 @@ impl Parts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Split,
+    Sequential,
+}
+
+enum Verifier {
+    Split(Parts),
+    Sequential(Built),
+}
+
 pub fn build(pf: &Proof, debug: bool) -> Parts {
+    let Verifier::Split(parts) = build_verifier(pf, debug, Layout::Split) else { unreachable!() };
+    parts
+}
+
+fn build_sequential(pf: &Proof) -> Built {
+    let Verifier::Sequential(script) = build_verifier(pf, false, Layout::Sequential) else { unreachable!() };
+    script
+}
+
+fn build_verifier(pf: &Proof, debug: bool, script_layout: Layout) -> Verifier {
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -490,7 +522,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
 
     let mut pl = Payload::default();
 
-    let salt = pl.put(&eq_(qv(pf.p("channel_salt"))));
+    let salt = pl.put(&words(qv(pf.p("channel_salt"))));
     let trace_root = pl.put(&hv(pf.p("trace_root")));
     let interaction_root = pl.put(&hv(pf.p("interaction_root")));
     let composition_root = pl.put(&hv(pf.p("composition_root")));
@@ -498,23 +530,23 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     let interaction_nonce = pl.put(&nonce("interaction_pow_nonce"));
     let oods_nonce = pl.put(&nonce("oods_pow_nonce"));
     let claimed: Vec<Q> = arr(pf.p("claimed_sums")).iter().map(qv).collect();
-    let claimed_off = pl.put(&claimed.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
+    let claimed_off = pl.put(&claimed.iter().flat_map(|q| words(*q)).collect::<Vec<_>>());
 
     let oods_block = pl.b.len();
     let mut oods_offset: HashMap<(&str, usize), usize> = HashMap::new();
     for (key, name) in [("pre_at_oods", "pre"), ("trace_at_oods", "trace")] {
         for (k, v) in arr(pf.p(key)).iter().enumerate() {
-            oods_offset.insert((name, k), pl.put(&eq_(qv(v))));
+            oods_offset.insert((name, k), pl.put(&words(qv(v))));
         }
     }
     for k in 0..n_cols[2] {
         if !pf.p("int_at_prev")[k].is_null() {
-            oods_offset.insert(("intp", k), pl.put(&eq_(qv(&pf.p("int_at_prev")[k]))));
+            oods_offset.insert(("intp", k), pl.put(&words(qv(&pf.p("int_at_prev")[k]))));
         }
-        oods_offset.insert(("int", k), pl.put(&eq_(qv(&pf.p("int_at_oods")[k]))));
+        oods_offset.insert(("int", k), pl.put(&words(qv(&pf.p("int_at_oods")[k]))));
     }
     for (k, v) in arr(pf.p("comp_at_oods")).iter().enumerate() {
-        oods_offset.insert(("comp", k), pl.put(&eq_(qv(v))));
+        oods_offset.insert(("comp", k), pl.put(&words(qv(v))));
     }
     let oods_len = pl.b.len() - oods_block;
     let oods_val = |name: &str, k: usize, pl: &Payload| -> Q {
@@ -607,12 +639,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
 
     let fri_roots: Vec<usize> = arr(pf.p("fri_roots")).iter().map(|r| pl.put(&hv(r))).collect();
     let last_layer = qv(&pf.p("fri_last_layer")[0]);
-    let last_layer_off = pl.put(&eq_(last_layer));
+    let last_layer_off = pl.put(&words(last_layer));
     let fri_nonce = pl.put(&nonce("fri_pow_nonce"));
-    let logup_hints = pl.put(&logup_terms.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
-    let den_hint = pl.put(&eq_(qmul(qadd(ONE, oods_x), m(minv(2)))));
-    let d_hint = pl.put(&eq_(qinv(groups.iter().fold(ONE, |acc, g| qmul(acc, g.d)))));
-    let ir_hints = pl.put(&ir.iter().filter(|op| op["op"] == "hint").flat_map(|op| eq_(qv(&op["v"]))).collect::<Vec<_>>());
+    let logup_hints = pl.put(&logup_terms.iter().flat_map(|q| words(*q)).collect::<Vec<_>>());
+    let den_hint = pl.put(&words(qmul(qadd(ONE, oods_x), m(minv(2)))));
+    let d_hint = pl.put(&words(qinv(groups.iter().fold(ONE, |acc, g| qmul(acc, g.d)))));
+    let ir_hints = pl.put(&ir.iter().filter(|op| op["op"] == "hint").flat_map(|op| words(qv(&op["v"]))).collect::<Vec<_>>());
 
     let q_base = pl.b.len();
     let mut layout: Option<QueryLayout> = None;
@@ -646,7 +678,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             let num = qsub(qadd(qmul(g.a, m(qy)), g.b), qmul(g.d, *s));
             let den = qinv(qsub(qmul(g.d, m(qx)), qadd(qmul(g.e, m(qy)), g.f)));
             fri_input = qadd(fri_input, qmul(num, den));
-            deep.extend(eq_(den));
+            deep.extend(words(den));
         }
         ql.deep = rel(pl.put(&deep));
         assert_eq!(fri_input, fri_input_expected[k], "native DEEP quotient, query {k}");
@@ -685,7 +717,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             let witness: Vec<Q> = arr(&pf.p("fri_witness")[l][k]).iter().map(qv).collect();
             let pos = (q >> shift) & ((1 << step) - 1);
             assert_eq!(witness[pos], cur, "native FRI coset check, query {k} layer {l}");
-            ql.fri_witness.push(rel(pl.put(&witness.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>())));
+            ql.fri_witness.push(rel(pl.put(&witness.iter().flat_map(|q| words(*q)).collect::<Vec<_>>())));
             ql.fri_path.push(rel(pl.put(&arr(&pf.p("fri_auth_paths")[l][k]).iter().flat_map(hv).collect::<Vec<_>>())));
 
             let mut values = witness;
@@ -731,34 +763,31 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             a = qmul(a, a);
         }
     }
+    // The sequential script reads the same context from the end of its shared payload.
+    let ctx_start = if script_layout == Layout::Sequential { pl.b.len() } else { 0 };
     let mut ctx = root_bytes.clone();
     ctx.extend_from_slice(&pl.b[trace_root..trace_root + 96]);
     ctx.extend_from_slice(&pl.b[fri_roots[0]..fri_roots[0] + 32 * n_layers]);
-    let c_last = ctx.len();
-    ctx.extend(eq_(last_layer));
-    let c_oqc = ctx.len();
-    ctx.extend(eq_(oqc));
-    let c_alpha = ctx.len();
+    let c_last = ctx_start + ctx.len();
+    ctx.extend(words(last_layer));
+    let c_oqc = ctx_start + ctx.len();
+    ctx.extend(words(oqc));
+    let c_alpha = ctx_start + ctx.len();
     for (_, a) in &alphas {
-        ctx.extend(eq_(*a));
+        ctx.extend(words(*a));
     }
-    let c_groups = ctx.len();
+    let c_groups = ctx_start + ctx.len();
     for grp in &groups {
         for v in [grp.d, grp.e, grp.f, grp.a, grp.b] {
-            ctx.extend(eq_(v));
+            ctx.extend(words(v));
         }
     }
-    let c_pos = ctx.len();
+    let c_pos = ctx_start + ctx.len();
     for &q in &queries {
         ctx.extend((q as u32).to_le_bytes());
     }
-    let (c_trace, c_fri) = (32, 128);
+    let (c_trace, c_fri) = (ctx_start + 32, ctx_start + 128);
     let digest = Blake2s256::digest(&ctx).to_vec();
-
-    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
-    let accepted = accepted_redeem(&root_bytes, &output);
-    let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
-    let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
 
     let mut g = G::new(debug, &[]);
     define_m31_tower(&mut g);
@@ -862,8 +891,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.name("z");
     draw_qm31(&mut g, &mut n_draws);
     g.name("alpha");
-    g.expect("z", &eq_(z));
-    g.expect("alpha", &eq_(alpha));
+    g.expect("z", &words(z));
+    g.expect("alpha", &words(alpha));
 
     g.pick("alpha");
     g.pick("alpha");
@@ -873,7 +902,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.pick("alpha");
     g.f(OpFieldMul);
     g.name("a3");
-    g.data(&eq_(ZERO));
+    g.data(&words(ZERO));
     g.name("sum");
     for i in 0..9usize {
         g.data(&e4(GATE_RELATION_ID));
@@ -911,7 +940,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.name("sum");
     }
     g.take("sum");
-    g.data(&eq_(ZERO));
+    g.data(&words(ZERO));
     g.check("logup sum");
     g.drop_slot("a2");
     g.drop_slot("a3");
@@ -933,11 +962,11 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.f(OpFieldMul);
     g.name("t2");
     g.pick("t2");
-    g.data(&eq_(ONE));
+    g.data(&words(ONE));
     g.f(OpFieldAdd);
     g.inv(den_hint);
     g.name("den_inv");
-    g.data(&eq_(ONE));
+    g.data(&words(ONE));
     g.take("t2");
     g.f(OpFieldSub);
     g.pick("den_inv");
@@ -949,8 +978,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.take("den_inv");
     g.f(OpFieldMul);
     g.name("py");
-    g.expect("px", &eq_(oods_x));
-    g.expect("py", &eq_(oods_y));
+    g.expect("px", &words(oods_x));
+    g.expect("py", &words(oods_y));
     g.read(oods_block, oods_len);
     mix(&mut g, &mut n_draws);
 
@@ -960,13 +989,13 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.section("composition check (translated circuit gates)");
     draw_qm31(&mut g, &mut n_draws);
     g.name("oqc");
-    g.expect("oqc", &eq_(oqc));
+    g.expect("oqc", &words(oqc));
     for (l, &root) in fri_roots.iter().enumerate() {
         g.read(root, 32);
         mix(&mut g, &mut n_draws);
         draw_qm31(&mut g, &mut n_draws);
         g.name(&format!("fa{l}_0"));
-        g.expect(&format!("fa{l}_0"), &eq_(fri_alphas[l]));
+        g.expect(&format!("fa{l}_0"), &words(fri_alphas[l]));
         for f in 1..steps[l] {
             g.pick(&format!("fa{l}_{}", f - 1));
             g.op(OpDup, 0, Some(16));
@@ -1030,10 +1059,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
         }
         for (src, dst) in [("gy", "d"), ("gx", "e")] {
-            g.data(&[0; 8]);
-            g.pick(&format!("{src}{gi}"));
-            g.substr(8, 16);
-            g.cat();
+            g.imaginary(&format!("{src}{gi}"));
             g.name(&format!("{dst}{gi}"));
         }
         g.pick(&format!("d{gi}"));
@@ -1044,12 +1070,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.f(OpFieldMul);
         g.f(OpFieldSub);
         g.name(&format!("f{gi}"));
-        g.data(&eq_(ZERO));
+        g.data(&words(ZERO));
         g.name(&format!("a{gi}"));
-        g.data(&eq_(ZERO));
+        g.data(&words(ZERO));
         g.name(&format!("mv{gi}"));
     }
-    g.data(&eq_([0, 0, P - 2, 0]));
+    g.data(&words([0, 0, P - 2, 0]));
     g.name("p");
     for (i, r) in responses.iter().enumerate() {
         if i > 0 {
@@ -1058,13 +1084,10 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.f(OpFieldMul);
             g.name("p");
         }
-        g.read(oods_block + (r.oods_offset - oods_block), 16);
+        g.read(r.oods_offset, 16);
         g.name("v");
         g.take(&format!("a{}", r.group));
-        g.data(&[0; 8]);
-        g.pick("v");
-        g.substr(8, 16);
-        g.cat();
+        g.imaginary("v");
         g.pick("p");
         g.f(OpFieldMul);
         g.f(OpFieldAdd);
@@ -1088,7 +1111,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.name(&format!("b{gi}"));
         g.drop_slot(&format!("gx{gi}"));
     }
-    g.data(&eq_(ONE));
+    g.data(&words(ONE));
     for gi in 0..groups.len() {
         g.pick(&format!("d{gi}"));
         g.f(OpFieldMul);
@@ -1125,10 +1148,6 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.take("T");
     g.check("context digest");
     drop_all(&mut g);
-    successor(&mut g, &successor_spk);
-    g.section("context digest and successor");
-    let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
-    let sections = g.sections;
 
     let n_groups = groups.len();
     let leaf_pos: Vec<Vec<usize>> = (0..4)
@@ -1155,13 +1174,13 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     let emit_query = |g: &mut G, k: usize, qb: usize| {
         g.read(c_pos + 4 * k, 4);
         g.name("q");
-        g.data(&ept(gen_pt(log_n + 1)));
+        g.data(&words(gen_pt(log_n + 1)));
         g.name("P");
         for i in 1..log_n {
             g.bit("q", i);
             g.iff(|g| {
                 g.take("P");
-                g.data(&ept(gen_pt(i)));
+                g.data(&words(gen_pt(i)));
                 g.f(OpFieldMul);
                 g.name("P");
             });
@@ -1170,7 +1189,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.iff(|g| conj_top(g, "P"));
         if debug {
             g.pick("P");
-            g.data(&ept([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
+            g.data(&words([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
             g.check("query point");
         }
 
@@ -1193,7 +1212,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.pick("P");
         g.substr(4, 8);
         g.name("qy");
-        g.data(&eq_(ZERO));
+        g.data(&words(ZERO));
         g.name("cur");
         for (gi, samples) in group_samples.iter().enumerate() {
             let &(mut e, off) = samples.last().unwrap();
@@ -1240,7 +1259,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.drop_slot("qy");
         if debug {
             g.pick("cur");
-            g.data(&eq_(fri_input_expected[k]));
+            g.data(&words(fri_input_expected[k]));
             g.check("FRI input");
         }
 
@@ -1256,7 +1275,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.bit("q", i);
                     g.iff(|g| {
                         g.take("B");
-                        g.data(&ept(conj(gen_pt(i))));
+                        g.data(&words(conj(gen_pt(i))));
                         g.f(OpFieldMul);
                         g.name("B");
                     });
@@ -1276,7 +1295,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.bit("q", shift + i);
                     g.iff(|g| {
                         g.take("B");
-                        g.data(&ept(conj(gen_pt(i + 1))));
+                        g.data(&words(conj(gen_pt(i + 1))));
                         g.f(OpFieldMul);
                         g.name("B");
                     });
@@ -1364,62 +1383,81 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.drop_slot("q");
     };
 
-    let query_parts: Vec<Built> = batches
+    let emit_queries = |g: &mut G, batch: Range<usize>, query_start: usize| {
+        g.data(&digest);
+        g.name("T");
+        g.read(ctx_start, ctx.len());
+        g.blake();
+        g.take("T");
+        g.check("context digest");
+        g.read(ctx_start, 32);
+        g.name("root");
+        g.read(c_oqc, 16);
+        g.name(&pw(1));
+        let top_bit = exps.last().unwrap().ilog2();
+        for b in 1..=top_bit {
+            g.pick(&pw(1 << (b - 1)));
+            g.op(OpDup, 0, Some(16));
+            g.f(OpFieldMul);
+            g.name(&pw(1 << b));
+        }
+        for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
+            let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
+            g.pick(&pw(bits.next().unwrap()));
+            for b in bits {
+                g.pick(&pw(b));
+                g.f(OpFieldMul);
+            }
+            g.name(&pw(e));
+        }
+        for b in 0..=top_bit {
+            if !exps.contains(&(1 << b)) {
+                g.drop_slot(&pw(1 << b));
+            }
+        }
+        g.data(&words([0, 0, P - 2, 0]));
+        g.name("p0");
+        for (i, (n, _)) in alphas.iter().enumerate() {
+            g.read(c_alpha + 16 * i, 16);
+            g.name(n);
+        }
+        for gi in 0..n_groups {
+            for (j, v) in GROUP_FIELDS.iter().enumerate() {
+                g.read(c_groups + 80 * gi + 16 * j, 16);
+                g.name(&format!("{v}{gi}"));
+            }
+        }
+        for (i, k) in batch.enumerate() {
+            emit_query(g, k, query_start + i * stride);
+        }
+        drop_all(g);
+    };
+
+    if script_layout == Layout::Sequential {
+        emit_queries(&mut g, 0..n_queries, q_base);
+        g.num(1);
+        pl.put(&ctx);
+        return Verifier::Sequential(Built { redeem: g.s, payload: pl.b, checks: g.checks });
+    }
+
+    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
+    let accepted = accepted_redeem(&root_bytes, &output);
+    let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
+    let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
+    successor(&mut g, &successor_spk);
+    g.section("context digest and successor");
+    let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
+    let sections = g.sections;
+
+    let query_parts = batches
         .iter()
         .map(|batch| {
             let mut g = G::new(debug, &[]);
             define_m31_tower(&mut g);
-            g.data(&digest);
-            g.name("T");
-            g.read(0, ctx.len());
-            g.blake();
-            g.take("T");
-            g.check("context digest");
-            g.read(0, 32);
-            g.name("root");
-            g.read(c_oqc, 16);
-            g.name(&pw(1));
-            let top_bit = exps.last().unwrap().ilog2();
-            for b in 1..=top_bit {
-                g.pick(&pw(1 << (b - 1)));
-                g.op(OpDup, 0, Some(16));
-                g.f(OpFieldMul);
-                g.name(&pw(1 << b));
-            }
-            for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
-                let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
-                g.pick(&pw(bits.next().unwrap()));
-                for b in bits {
-                    g.pick(&pw(b));
-                    g.f(OpFieldMul);
-                }
-                g.name(&pw(e));
-            }
-            for b in 0..=top_bit {
-                if !exps.contains(&(1 << b)) {
-                    g.drop_slot(&pw(1 << b));
-                }
-            }
-            g.data(&eq_([0, 0, P - 2, 0]));
-            g.name("p0");
-            for (i, (n, _)) in alphas.iter().enumerate() {
-                g.read(c_alpha + 16 * i, 16);
-                g.name(n);
-            }
-            for gi in 0..n_groups {
-                for (j, v) in GROUP_FIELDS.iter().enumerate() {
-                    g.read(c_groups + 80 * gi + 16 * j, 16);
-                    g.name(&format!("{v}{gi}"));
-                }
-            }
-            let mut payload = ctx.clone();
-            for k in batch.clone() {
-                let qb = payload.len();
-                payload.extend_from_slice(&pl.b[q_base + k * stride..q_base + (k + 1) * stride]);
-                emit_query(&mut g, k, qb);
-            }
-            drop_all(&mut g);
+            emit_queries(&mut g, batch.clone(), ctx.len());
             successor(&mut g, &successor_spk);
+            let mut payload = ctx.clone();
+            payload.extend_from_slice(&pl.b[q_base + batch.start * stride..q_base + batch.end * stride]);
             Built { redeem: g.s, payload, checks: g.checks }
         })
         .collect();
@@ -1440,7 +1478,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         ("composition leaf", (1, qb0 + ql.leaf[3])),
         ("DEEP inverse", (1, qb0 + ql.deep)),
     ]);
-    Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
+    Verifier::Split(Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at })
 }
 
 fn conj_top(g: &mut G, n: &str) {
@@ -1523,7 +1561,7 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool, mut at: usize) {
     g.name("hc0");
     for i in 1..n_pts {
         g.pick(&format!("hc{}", i - 1));
-        g.data(&ept(generator));
+        g.data(&words(generator));
         g.f(OpFieldMul);
         g.name(&format!("hc{i}"));
     }
@@ -1613,9 +1651,9 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
             if c[1..] == [0; 3] {
                 g.data(&e4(c[0]));
             } else if c[2..] == [0; 2] {
-                g.data(&ept([c[0], c[1]]));
+                g.data(&words([c[0], c[1]]));
             } else {
-                g.data(&eq_(c));
+                g.data(&words(c));
             }
         } else {
             let name = r["i"].as_str().unwrap();
@@ -1680,13 +1718,12 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
 fn pointwise_mul(g: &mut G) {
     g.widen();
     g.name("pb");
+    g.swap();
     g.widen();
     g.name("pa");
     for c in 0..4 {
-        g.pick("pa");
-        g.substr(4 * c, 4 * c + 4);
-        g.pick("pb");
-        g.substr(4 * c, 4 * c + 4);
+        g.coordinate("pa", c);
+        g.coordinate("pb", c);
         g.f(OpFieldMul);
         if c > 0 {
             g.cat();
@@ -1697,8 +1734,11 @@ fn pointwise_mul(g: &mut G) {
 }
 
 fn define_m31_tower(g: &mut G) {
+    // i² = -1 and u² = 2 + i. Stack widths select M31, CM31 or QM31.
+    let cm31 = words([P - 1, 0]);
+    let qm31 = words([2, 1, 0, 0]);
     g.data(&e4(P));
-    g.data(&[&[2u8][..], &e4(P - 1), &e4(0), &[2], &e4(2), &e4(1), &e4(0), &e4(0)].concat());
+    g.data(&[&[2u8][..], &cm31, &[2], &qm31].concat());
     g.op(OpFieldDefine, 2, None);
 }
 
@@ -1918,6 +1958,23 @@ pub fn load_proof() -> Proof {
         None => include_str!("../test-data/stwo/recursion_proof_b1_q70.json").to_string(),
     };
     Proof { j: serde_json::from_str(&json).unwrap() }
+}
+
+#[test]
+fn pointwise_gate_multiplies_stwo_coordinates() {
+    use kaspa_consensus_core::tx::PopulatedTransaction;
+
+    let mut g = G::new(false, &[]);
+    define_m31_tower(&mut g);
+    g.data(&words([1, 2, 3, 4]));
+    g.data(&words([5, 6, 7, 8]));
+    pointwise_mul(&mut g);
+    g.data(&words([5, 12, 21, 32]));
+    g.op(OpEqual, 2, Some(0));
+
+    let reused = SigHashReusedValuesUnsync::new();
+    let cache = Cache::new(1);
+    TxScriptEngine::<PopulatedTransaction, _>::from_script(&g.s, &reused, &cache, Default::default()).execute().unwrap();
 }
 
 #[test]

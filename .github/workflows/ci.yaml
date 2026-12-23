@@ -24,6 +24,16 @@ jobs:
       - name: Run cargo check
         run: cargo check --tests --workspace --benches
 
+  windows-fields:
+    name: Windows field arithmetic
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare field arithmetic against the BigUint reference
+        run: cargo test --locked -p kaspa-txscript --lib field::tests
+
   test:
     name: Test Suite
     # runs-on: ${{ matrix.os }}
