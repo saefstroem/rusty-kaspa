@@ -115,7 +115,7 @@ const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
     let [a, b] = vm.dstack.pop_raw()?;
     let field = vm.field.as_mut().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
-    let units = field.units(op, a.len().max(b.len()));
+    let units = field.units(op, a.len().max(b.len()))?;
     vm.runtime_resource_meter.consume_script_units(ScriptUnits(units))?;
     let out = field.apply(op, &a, &b)?;
     vm.dstack.push(out.into())
@@ -1596,9 +1596,9 @@ opcode_list! {
         vm.dstack.push(x.into())
     }
     opcode OpFieldDefine<0xe0, 1>(self, vm) {
-        let [p, polynomial] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(ScriptUnits(Field::define_units(&p, polynomial.len())))?;
-        vm.field = Some(Field::define(&p, &polynomial)?);
+        let [p, levels] = vm.dstack.pop_raw()?;
+        vm.consume_script_units(ScriptUnits(Field::define_units(&p, levels.len())))?;
+        vm.field = Some(Field::define(&p, &levels)?);
         Ok(())
     }
 

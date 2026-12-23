@@ -25,7 +25,7 @@ fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
 struct Defined {
     p: BigUint,
     width: usize,
-    degree: usize,
+    degrees: Vec<usize>,
 }
 
 impl Defined {
@@ -40,7 +40,7 @@ impl Defined {
     }
 
     fn operand(&self, rng: &mut StdRng) -> Vec<u8> {
-        let count = if rng.gen_bool(0.5) { 1 } else { self.degree };
+        let count = self.degrees[rng.gen_range(0..self.degrees.len())];
         self.coefficients(rng, count)
     }
 }
@@ -79,15 +79,24 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         s.push(OpFieldDefine);
         return None;
     }
-    let width = modulus.len();
-    let degree = if rng.gen_bool(0.5) { 1 } else { rng.gen_range(2..=16) };
-    let field = Defined { p, width, degree };
-    let mut polynomial = if degree == 1 { vec![] } else { field.coefficients(rng, degree) };
-    if rng.gen_bool(0.1) {
-        // A single coefficient is invalid for both scalars and extensions.
-        polynomial = bytes(rng, width);
+    let mut field = Defined { p, width: modulus.len(), degrees: vec![1] };
+    let mut levels = vec![];
+    let mut degree = 1;
+    while rng.gen_bool(0.5) {
+        let k = rng.gen_range(2..=4);
+        degree *= k;
+        if degree > 16 {
+            break;
+        }
+        levels.push(k as u8);
+        levels.extend(field.coefficients(rng, degree));
+        field.degrees.push(degree);
     }
-    push(s, &polynomial);
+    if rng.gen_bool(0.1) {
+        levels.truncate(rng.gen_range(0..=levels.len()));
+        levels.push(rng.r#gen());
+    }
+    push(s, &levels);
     s.push(OpFieldDefine);
     Some(field)
 }

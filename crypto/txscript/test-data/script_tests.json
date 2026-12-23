@@ -1420,64 +1420,71 @@
     "OpHashChain errors on empty stack"
   ],
   [
-    "0x02 0x0001 0x02 0x0001",
-    "0x01 0x07 0x02 0x0100 FIELD_DEFINE FIELD_MUL 0x02 0x0600 EQUAL",
+    "0x10 0x00000000000000000100000000000000 0x10 0x00000000000000000100000000000000",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
     "",
     "OK",
-    "OpFieldMul reduces x^2 to -1 modulo x^2 + 1 over F7"
+    "OpFieldMul: u^2 = 2 + i"
   ],
   [
     "0x04 0xfeffff7f 0x04 0x02000000",
-    "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_ADD 0x04 0x01000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD 0x04 0x01000000 EQUAL",
     "",
     "OK",
     "OpFieldAdd reduces mod 2^31 - 1 and keeps M31 width"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_SUB 0x04 0xfeffff7f EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_SUB 0x04 0xfeffff7f EQUAL",
     "",
     "OK",
     "OpFieldSub computes second-from-top minus top"
   ],
   [
-    "0x01 0x03 0x02 0x0102",
-    "0x01 0x07 0x02 0x0100 FIELD_DEFINE FIELD_MUL 0x02 0x0306 EQUAL",
+    "0x04 0x03000000 0x10 0x01000000020000000300000004000000",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
     "",
     "OK",
-    "OpFieldMul lifts a scalar into GF(7^2) for 3 * (1 + 2x)"
+    "OpFieldMul widens an M31 scalar to QM31"
   ],
   [
-    "0x02 0x0107 0x01 0x01",
-    "0x01 0x07 0x02 0x0100 FIELD_DEFINE FIELD_ADD",
+    "0x04 0x01000000 0x08 0x0000000001000000",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD DUP 0x08 0x0100000001000000 EQUALVERIFY 0x10 0x00000000000000000100000000000000 FIELD_MUL 0x10 0x00000000000000000100000001000000 EQUAL",
+    "",
+    "OK",
+    "One definition supports 1 + i in CM31 followed by (1 + i) * u in QM31"
+  ],
+  [
+    "0x04 0xffffff7f 0x04 0x01000000",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
     "OpFieldAdd rejects non-canonical coefficients"
   ],
   [
-    "0x02 0x0100 0x01 0x01",
-    "0x01 0x07 0x03 0x020000 FIELD_DEFINE FIELD_ADD",
+    "0x03 0x010000 0x04 0x01000000",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
-    "OpFieldAdd rejects a two-coefficient operand in a cubic extension"
+    "OpFieldAdd rejects operands that are not 4, 8 or 16 bytes"
   ],
   [
     "0x04 0x02000000 0x04 0x00000040",
-    "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_MUL 0x04 0x01000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x04 0x01000000 EQUAL",
     "",
     "OK",
     "A claimed inverse is checked by multiplication: 2 * 2^30 = 1 in M31"
   ],
   [
-    "0x02 0x0001 0x02 0x0006",
-    "0x01 0x07 0x02 0x0100 FIELD_DEFINE FIELD_MUL 0x02 0x0100 EQUAL",
+    "0x10 0x00000000000000000100000000000000 0x10 0x000000000000000066666666cccccc4c",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x10 0x01000000000000000000000000000000 EQUAL",
     "",
     "OK",
-    "A claimed inverse is checked by multiplication: x * (-x) = 1 in GF(7^2)"
+    "A claimed inverse is checked by multiplication: u * (2 - i)u / 5 = 1 in QM31"
   ],
   [
     "0x04 0x02000000 0x04 0x03000000",
-    "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_MUL 0x04 0x01000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x04 0x01000000 EQUAL",
     "",
     "EVAL_FALSE",
     "A wrong claimed inverse fails the multiplication check"
@@ -1498,7 +1505,7 @@
   ],
   [
     "0x02 0x0605 0x02 0x0605",
-    "0x01 0x0f 0x02 0x0e00 FIELD_DEFINE FIELD_MUL 0x02 0x0100 EQUAL",
+    "0x01 0x0f 0x03 0x020100 FIELD_DEFINE FIELD_MUL 0x02 0x0100 EQUAL",
     "",
     "OK",
     "A claimed inverse works over a composite modulus: (6 + 5x)^2 = 1 when p = 15 and x^2 = 1"
@@ -1512,28 +1519,28 @@
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0 IF 0x04 0xffffff7f 0 FIELD_DEFINE ENDIF FIELD_ADD",
+    "0 IF 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE ENDIF FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
     "OpFieldDefine in a branch that does not run defines nothing"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0x04 0xffffff7f 0 FIELD_DEFINE 0x04 0xffffff7f 0 FIELD_DEFINE FIELD_ADD 0x04 0x03000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD 0x04 0x03000000 EQUAL",
     "",
     "OK",
     "OpFieldDefine may be repeated"
   ],
   [
     "",
-    "0x04 0xffffff7f 0 FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL 0x01 0x07 0x02 0x0406 FIELD_DEFINE 0x02 0x0001 0x02 0x0001 FIELD_MUL 0x04 0xffffff7f 0 FIELD_DEFINE SWAP 0x04 0x05000000 FIELD_ADD 0x04 0x0b000000 EQUALVERIFY 0x02 0x0301 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL 0x01 0x07 0x03 0x020301 FIELD_DEFINE 0x02 0x0001 0x02 0x0001 FIELD_MUL 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE SWAP 0x04 0x05000000 FIELD_ADD 0x04 0x0b000000 EQUALVERIFY 0x02 0x0301 EQUAL",
     "",
     "OK",
     "A script can switch between fields: M31, then GF(7^2), then M31 again"
   ],
   [
     "",
-    "0x04 0xffffff7f 0 FIELD_DEFINE 0x01 0x07 0x02 0x0406 FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x01 0x07 0x03 0x020301 FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL",
     "",
     "UNKNOWN_ERROR",
     "Redefining the field replaces it, so M31 operands no longer fit after switching to GF(7^2)"
@@ -1550,14 +1557,14 @@
     "FIELD_DEFINE",
     "",
     "UNKNOWN_ERROR",
-    "OpFieldDefine rejects a partial polynomial coefficient"
+    "OpFieldDefine rejects a truncated extension level"
   ],
   [
     "0x08 0x0100000002000000 0x04 0x01000000",
     "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
-    "A scalar field rejects a two-coefficient operand"
+    "Field operands must be as wide as a level of the defined field"
   ],
   [
     "0x10 0x00000000000000000000000000000040 0x10 0x03000000000000000000000000000000",
@@ -1582,10 +1589,45 @@
   ],
   [
     "0x02 0x0001 0x02 0x0001",
-    "0x01 0x07 0x02 0x0406 FIELD_DEFINE FIELD_MUL 0x02 0x0301 EQUAL",
+    "0x01 0x07 0x03 0x020301 FIELD_DEFINE FIELD_MUL 0x02 0x0301 EQUAL",
     "",
     "OK",
-    "A reduction polynomial may use every coefficient: x^2 = x + 3"
+    "An extension level may use every coefficient: x^2 = x + 3"
+  ],
+  [
+    "0x02 0x0001 0x02 0x0001",
+    "0x01 0x07 0x03 0x020600 FIELD_DEFINE FIELD_MUL 0x02 0x0600 EQUAL",
+    "",
+    "OK",
+    "OpFieldMul reduces x^2 to -1 modulo x^2 + 1 over F7"
+  ],
+  [
+    "0x01 0x03 0x02 0x0102",
+    "0x01 0x07 0x03 0x020600 FIELD_DEFINE FIELD_MUL 0x02 0x0306 EQUAL",
+    "",
+    "OK",
+    "OpFieldMul lifts a scalar into GF(7^2) for 3 * (1 + 2x)"
+  ],
+  [
+    "0x02 0x0001 0x02 0x0006",
+    "0x01 0x07 0x03 0x020600 FIELD_DEFINE FIELD_MUL 0x02 0x0100 EQUAL",
+    "",
+    "OK",
+    "A claimed inverse is checked by multiplication: x * (-x) = 1 in GF(7^2)"
+  ],
+  [
+    "0x02 0x0107 0x01 0x01",
+    "0x01 0x07 0x03 0x020600 FIELD_DEFINE FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldAdd rejects non-canonical coefficients"
+  ],
+  [
+    "0x02 0x0100 0x01 0x01",
+    "0x01 0x07 0x04 0x03050000 FIELD_DEFINE FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldAdd rejects a two-coefficient operand in a cubic extension"
   ],
   [
     "0x01 0x01 0x01 0x01",
@@ -1596,7 +1638,7 @@
   ],
   [
     "0x02 0x0001 0x02 0x0001",
-    "0x01 0x02 0x02 0x0101 FIELD_DEFINE FIELD_MUL 0x02 0x0101 EQUAL",
+    "0x01 0x02 0x03 0x020101 FIELD_DEFINE FIELD_MUL 0x02 0x0101 EQUAL",
     "",
     "OK",
     "In GF(4) defined by x^2 + x + 1, x^2 equals x + 1"
@@ -1609,14 +1651,14 @@
     "OpFieldDefine rejects a redundant high zero byte in the modulus"
   ],
   [
-    "0x01 0x07 0x01 0x01",
+    "0x01 0x07 0x02 0x0101",
     "FIELD_DEFINE",
     "",
     "UNKNOWN_ERROR",
     "OpFieldDefine rejects a degree-one polynomial"
   ],
   [
-    "0x01 0x07 0x02 0x0107",
+    "0x01 0x07 0x08 0x0206000202070000",
     "FIELD_DEFINE",
     "",
     "UNKNOWN_ERROR",

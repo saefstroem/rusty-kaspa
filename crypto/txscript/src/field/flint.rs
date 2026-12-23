@@ -1,87 +1,111 @@
-//! FLINT owns the coefficient storage. One field definition owns its context,
-//! reduction polynomial and three reusable buffers for the operands and result.
+//! FLINT supplies modular arithmetic for the base of every tower. A modulus
+//! that fits in one word uses nmod. Wider ones use fmpz_mod with the same API.
 
-use super::{FieldOp, MAX_MODULUS_BYTES};
-use kaspa_flint_sys::{self as flint, fmpz_mod_ctx_struct as Context, fmpz_mod_poly_struct as Polynomial};
+use super::{Arithmetic, Base, MAX_MODULUS_BYTES, Tower, TxScriptError};
+use kaspa_flint_sys as flint;
 
-pub(super) struct Arithmetic {
-    width: usize,
-    ctx: Context,
-    modulus: Polynomial,
-    lhs: Polynomial,
-    rhs: Polynomial,
-    result: Polynomial,
+pub(super) fn arithmetic(p: &[u8], levels: &[u8]) -> Result<Box<dyn Arithmetic>, TxScriptError> {
+    if p.len() <= 8 {
+        let mut ctx = flint::nmod_t::default();
+        // SAFETY: Field::define checked p >= 2. nmod_init stores no pointers.
+        unsafe { flint::nmod_init(&mut ctx, word(p)) };
+        Ok(Box::new(Tower::new(p.len(), ctx, levels)?))
+    } else {
+        let mut ctx = flint::fmpz_mod_ctx_struct::default();
+        let modulus = Integer::from_bytes(p);
+        // SAFETY: FLINT copies the validated modulus. Large owns this context.
+        unsafe { flint::fmpz_mod_ctx_init(&mut ctx, &modulus.0) };
+        Ok(Box::new(Tower::new(p.len(), Large(ctx), levels)?))
+    }
 }
 
-impl Arithmetic {
-    pub(super) fn new(p: &[u8], coefficients: &[u8]) -> Self {
-        let width = p.len();
-        let mut ctx = Context::default();
-        let modulus = Integer::from_bytes(p);
-        // SAFETY: Field::define checked p >= 2. FLINT copies it into the context.
-        unsafe { flint::fmpz_mod_ctx_init(&mut ctx, &modulus.0) };
+fn word(bytes: &[u8]) -> u64 {
+    let mut data = [0; 8];
+    data[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(data)
+}
 
-        let polynomial = || {
-            let mut poly = Polynomial::default();
-            // SAFETY: Each new polynomial uses the initialized context and is cleared in Drop.
-            unsafe { flint::fmpz_mod_poly_init(&mut poly, &ctx) };
-            poly
-        };
-        let mut field = Self { width, modulus: polynomial(), lhs: polynomial(), rhs: polynomial(), result: polynomial(), ctx };
+// nmod_t is passed by value in C. The Unix bindings omit Copy for all structs.
+fn by_value(ctx: &flint::nmod_t) -> flint::nmod_t {
+    flint::nmod_t { n: ctx.n, ninv: ctx.ninv, norm: ctx.norm }
+}
 
-        // Append the implicit leading 1. For scalars the polynomial is just x,
-        // so the same FLINT operations work for all fields.
-        load(&mut field.modulus, coefficients, width, &field.ctx);
-        let degree = (coefficients.len() / width).max(1);
-        // SAFETY: The degree is bounded by Field::define and 1 is canonical.
-        unsafe { flint::fmpz_mod_poly_set_coeff_ui(&mut field.modulus, degree as _, 1, &field.ctx) };
-        field
+// SAFETY: All operands below are canonical residues. They come from decode,
+// zero initialization or a previous operation with the same modulus.
+impl Base for flint::nmod_t {
+    type Element = u64;
+
+    fn decode(&self, bytes: &[u8]) -> Option<u64> {
+        let x = word(bytes);
+        (x < self.n).then_some(x)
     }
 
-    pub(super) fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Vec<u8> {
-        load(&mut self.lhs, a, self.width, &self.ctx);
-        load(&mut self.rhs, b, self.width, &self.ctx);
-        // SAFETY: All polynomials belong to this context, the output is distinct,
-        // and the monic modulus always has an invertible leading coefficient.
-        unsafe {
-            match op {
-                FieldOp::Add => flint::fmpz_mod_poly_add(&mut self.result, &self.lhs, &self.rhs, &self.ctx),
-                FieldOp::Sub => flint::fmpz_mod_poly_sub(&mut self.result, &self.lhs, &self.rhs, &self.ctx),
-                FieldOp::Mul => flint::fmpz_mod_poly_mulmod(&mut self.result, &self.lhs, &self.rhs, &self.modulus, &self.ctx),
-            }
-        }
+    fn encode(value: &u64, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&value.to_le_bytes()[..bytes.len()]);
+    }
 
-        // FLINT trims high zero coefficients. Restore the script's fixed width.
-        let mut out = vec![0; a.len().max(b.len())];
-        let mut value = Integer::default();
-        for (i, chunk) in out.chunks_exact_mut(self.width).enumerate() {
-            // SAFETY: The getter returns zero for indices past the end of the polynomial.
-            unsafe { flint::fmpz_mod_poly_get_coeff_fmpz(&mut value.0, &self.result, i as _, &self.ctx) };
-            value.write_bytes(chunk);
-        }
+    fn add(&self, a: &u64, b: &u64) -> u64 {
+        unsafe { flint::nmod_add(*a, *b, by_value(self)) }
+    }
+
+    fn sub(&self, a: &u64, b: &u64) -> u64 {
+        unsafe { flint::nmod_sub(*a, *b, by_value(self)) }
+    }
+
+    fn mul(&self, a: &u64, b: &u64) -> u64 {
+        unsafe { flint::nmod_mul(*a, *b, by_value(self)) }
+    }
+
+    fn add_mul(&self, sum: &u64, a: &u64, b: &u64) -> u64 {
+        unsafe { flint::nmod_addmul(*sum, *a, *b, by_value(self)) }
+    }
+}
+
+struct Large(flint::fmpz_mod_ctx_struct);
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        // SAFETY: This is the sole owner of the initialized context.
+        unsafe { flint::fmpz_mod_ctx_clear(&mut self.0) };
+    }
+}
+
+// SAFETY: Each operation reads canonical integers and writes to a fresh
+// initialized integer. No output aliases an input or the context.
+impl Base for Large {
+    type Element = Integer;
+
+    fn decode(&self, bytes: &[u8]) -> Option<Integer> {
+        let x = Integer::from_bytes(bytes);
+        (unsafe { flint::fmpz_mod_is_canonical(&x.0, &self.0) } != 0).then_some(x)
+    }
+
+    fn encode(value: &Integer, bytes: &mut [u8]) {
+        value.write_bytes(bytes);
+    }
+
+    fn add(&self, a: &Integer, b: &Integer) -> Integer {
+        let mut out = Integer::default();
+        unsafe { flint::fmpz_mod_add(&mut out.0, &a.0, &b.0, &self.0) };
         out
     }
-}
 
-impl Drop for Arithmetic {
-    fn drop(&mut self) {
-        // SAFETY: Each polynomial is exclusively owned and cleared before its context.
-        unsafe {
-            for poly in [&mut self.modulus, &mut self.lhs, &mut self.rhs, &mut self.result] {
-                flint::fmpz_mod_poly_clear(poly, &self.ctx);
-            }
-            flint::fmpz_mod_ctx_clear(&mut self.ctx);
-        }
+    fn sub(&self, a: &Integer, b: &Integer) -> Integer {
+        let mut out = Integer::default();
+        unsafe { flint::fmpz_mod_sub(&mut out.0, &a.0, &b.0, &self.0) };
+        out
     }
-}
 
-fn load(poly: &mut Polynomial, bytes: &[u8], width: usize, ctx: &Context) {
-    // SAFETY: Clear the previous coefficients, including any above the new degree.
-    unsafe { flint::fmpz_mod_poly_zero(poly, ctx) };
-    for (i, chunk) in bytes.chunks_exact(width).enumerate() {
-        let coefficient = Integer::from_bytes(chunk);
-        // SAFETY: The setter copies the initialized integer into the polynomial.
-        unsafe { flint::fmpz_mod_poly_set_coeff_fmpz(poly, i as _, &coefficient.0, ctx) };
+    fn mul(&self, a: &Integer, b: &Integer) -> Integer {
+        let mut out = Integer::default();
+        unsafe { flint::fmpz_mod_mul(&mut out.0, &a.0, &b.0, &self.0) };
+        out
+    }
+
+    fn add_mul(&self, sum: &Integer, a: &Integer, b: &Integer) -> Integer {
+        let mut out = Integer::default();
+        unsafe { flint::fmpz_mod_addmul(&mut out.0, &sum.0, &a.0, &b.0, &self.0) };
+        out
     }
 }
 
